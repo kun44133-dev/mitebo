@@ -23,7 +23,8 @@ final class ResponseSizeLimiter {
         if (maxBytes <= 0) {
             throw new IllegalArgumentException("maxBytes must be positive");
         }
-        long declaredLength = connection == null ? -1L : connection.getContentLengthLong();
+        // getContentLengthLong() was added in API 24; the app still supports API 23.
+        long declaredLength = connection == null ? -1L : connection.getContentLength();
         if (declaredLength > maxBytes) {
             stream.close();
             throw new ResponseTooLargeException(maxBytes);

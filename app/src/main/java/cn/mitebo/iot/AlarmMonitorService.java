@@ -901,12 +901,30 @@ public class AlarmMonitorService extends Service {
         String value = sensor == null ? "" : firstValue(sensor, "name", "deviceName");
         if (value.length() == 0) {
             value = alarm == null ? "" : firstValue(alarm, "deviceName", "sensorName", "name");
+            if (isAlarmSpeechTypeLabel(value)) {
+                return "";
+            }
         }
         String readable = readableNameForSpeech(value);
         if (readable.length() > 0 && !"-".equals(readable)) {
             return readable;
         }
         return "";
+    }
+
+    private boolean isAlarmSpeechTypeLabel(String value) {
+        String text = clean(value).replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+        return "超压".equals(text)
+                || "超压报警".equals(text)
+                || "超压告警".equals(text)
+                || "压力高".equals(text)
+                || "压力上限报警".equals(text)
+                || "低压".equals(text)
+                || "低压报警".equals(text)
+                || "低压告警".equals(text)
+                || "压力低".equals(text)
+                || "压力下限报警".equals(text)
+                || "overpressure".equals(text);
     }
 
     private String alarmSpeechSensorFallback(JSONObject alarm, JSONObject sensor) {
@@ -926,7 +944,12 @@ public class AlarmMonitorService extends Service {
         if (text.contains("电量") || text.contains("battery")) {
             return "电量低";
         }
-        if (text.contains("上限") || text.contains("高") || text.contains("upper")) {
+        if (text.contains("上限")
+                || text.contains("超压")
+                || text.contains("高压")
+                || text.contains("压力高")
+                || text.contains("upper")
+                || text.contains("overpressure")) {
             return "压力高";
         }
         return "压力低";

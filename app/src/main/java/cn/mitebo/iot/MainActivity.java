@@ -78,9 +78,12 @@ import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -137,8 +140,14 @@ public class MainActivity extends Activity {
     private static final long ALARM_REFRESH_MS = 5000;
     private static final long MOULD_REFRESH_MS = 5000;
     private static final int ALARM_PAGE_SIZE = 100;
+    // The server caps alarm pages at 100 rows even when a larger pageSize is requested.
+    private static final int ALARM_DATE_SCAN_PAGE_SIZE = 100;
     private static final int MAX_ALARM_PAGE_COUNT = 1;
     private static final int MAX_ALARM_DATE_SCAN_PAGES = 300;
+    private static final int MAX_CACHED_ALARM_POINTS_PER_SENSOR = 50;
+    private static final int MAX_ALARM_PAGE_CACHE_ENTRIES = 8;
+    private static final long ALARM_PAGE_CACHE_FRESH_MS = 60 * 1000L;
+    private static final int SENSOR_PICKER_PAGE_SIZE = 50;
     private static final int BOTTOM_NAV_HEIGHT_DP = 58;
     private static final int MOULD_TOGGLE_HEIGHT_DP = 40;
     private static final int MOULD_TOGGLE_NAV_GAP_DP = -3;
@@ -226,6 +235,9 @@ public class MainActivity extends Activity {
     };
     private final List<String> expandedMouldIds = new ArrayList<>();
     private final List<String> expandedAlarmIds = new ArrayList<>();
+    private final Set<String> expandedAlarmMouldGroups = new HashSet<>();
+    private final Set<String> expandedAlarmSensorGroups = new HashSet<>();
+    private final LinkedHashMap<String, AlarmPageCache> alarmPageCache = new LinkedHashMap<>(8, 0.75f, true);
     private final List<String> expandedGatewayIds = new ArrayList<>();
     private final Map<String, Double> lastPressureByDevice = new HashMap<>();
     private final Map<String, Double> stableCandidatePressureByDevice = new HashMap<>();
@@ -250,7 +262,12 @@ public class MainActivity extends Activity {
     private TextView fixedAlarmHintView;
     private int listRequestVersion = 0;
     private int loadingListRequestVersion = 0;
+    private boolean listRequestInFlight = false;
+    private int listInFlightVersion = 0;
     private int alarmCountRequestVersion = 0;
+    private boolean alarmCountRequestInFlight = false;
+    private boolean mouldPressureRequestInFlight = false;
+    private int mouldPressureRequestVersion = 0;
     private final Handler refreshHandler = new Handler(Looper.getMainLooper());
     private final Runnable pressureRefresh = new Runnable() {
         @Override
@@ -258,9 +275,7 @@ public class MainActivity extends Activity {
             if (appInForeground && token != null && content != null) {
                 if (currentTab == 2) {
                     refreshVisibleMouldPressureValues();
-                } else if (currentTab == 1 && shouldKeepAlarmListStable()) {
-                    fetchAlarmCount(false);
-                } else {
+                } else if (currentTab != 1) {
                     loadList(false);
                 }
                 refreshHandler.postDelayed(this, currentTab == 2 ? MOULD_REFRESH_MS : DEFAULT_REFRESH_MS);
@@ -375,6 +390,12 @@ public class MainActivity extends Activity {
         appInForeground = false;
         refreshHandler.removeCallbacks(pressureRefresh);
         refreshHandler.removeCallbacks(alarmRefresh);
+        listRequestInFlight = false;
+        listRequestVersion++;
+        alarmCountRequestInFlight = false;
+        alarmCountRequestVersion++;
+        mouldPressureRequestInFlight = false;
+        mouldPressureRequestVersion++;
         stopAlarmSoundLoop();
         stopAlarmSpeech();
         if (!isAppExpired() && token != null && token.length() > 0 && backgroundAlarmMonitorEnabled()) {
@@ -619,7 +640,7 @@ public class MainActivity extends Activity {
         panel.addView(tip, topMargin(dp(14)));
 
         TextView version = new TextView(this);
-        version.setText("作者 kunkun  版本号 1.0.93");
+        version.setText("作者 kunkun  版本号 1.0.110");
         version.setTextSize(13);
         version.setTextColor(0xffb7c9d9);
         version.setGravity(Gravity.CENTER);
@@ -885,6 +906,7 @@ public class MainActivity extends Activity {
                             macSearchInput = null;
                             expandedMouldIds.clear();
                             expandedAlarmIds.clear();
+                            clearAlarmGroupUiState();
                             expandedGatewayIds.clear();
                             resetPressureStateCaches();
                         }
@@ -913,6 +935,8 @@ public class MainActivity extends Activity {
         applyAdaptiveSystemBars(true);
         refreshHandler.removeCallbacks(pressureRefresh);
         refreshHandler.removeCallbacks(alarmRefresh);
+        listRequestInFlight = false;
+        listRequestVersion++;
         normalizeAlarmDateForCurrentTab();
         root.removeAllViews();
         loading.setVisibility(View.GONE);
@@ -947,7 +971,10 @@ public class MainActivity extends Activity {
         addFloatingMouldControls();
         root.addView(loading, centeredLoading());
         fetchAlarmCount(true);
-        loadList(true);
+        boolean freshAlarmCache = currentTab == 1 && renderCachedAlarmPage();
+        if (!freshAlarmCache) {
+            loadList(currentTab != 1 || alarmPageCache.get(currentAlarmPageCacheKey()) == null);
+        }
         schedulePressureRefresh();
         scheduleAlarmRefresh();
     }
@@ -1057,12 +1084,19 @@ public class MainActivity extends Activity {
             showEmpty("设备页默认不显示全部设备，请使用 MAC 查询、低电设备或添加监控");
             return;
         }
+        if (listRequestInFlight) {
+            return;
+        }
         final int requestVersion = ++listRequestVersion;
+        listRequestInFlight = true;
+        listInFlightVersion = requestVersion;
         final int requestTab = currentTab;
         final String requestAlarmDate = currentTab == 1 ? selectedAlarmDate() : "";
         final boolean requestAlarmHistoryAllMode = alarmHistoryAllMode;
         final boolean requestAlarmUnclearedOnly = alarmUnclearedOnly;
         final boolean requestAlarmDateManuallySelected = alarmDateManuallySelected;
+        final boolean requestHadAlarmCache = currentTab == 1
+                && alarmPageCache.containsKey(currentAlarmPageCacheKey());
         boolean showGlobalLoading = showProgress && currentTab != 2;
         if (showGlobalLoading) {
             loadingListRequestVersion = requestVersion;
@@ -1070,6 +1104,9 @@ public class MainActivity extends Activity {
         }
         String endpoint = buildListEndpoint();
         new ApiTask("GET", endpoint, null, true, result -> {
+            if (listInFlightVersion == requestVersion) {
+                listRequestInFlight = false;
+            }
             if (requestVersion != listRequestVersion
                     || !matchesListRequestState(requestTab, requestAlarmDate, requestAlarmHistoryAllMode, requestAlarmUnclearedOnly, requestAlarmDateManuallySelected)) {
                 if (showGlobalLoading && loadingListRequestVersion == requestVersion) {
@@ -1081,10 +1118,16 @@ public class MainActivity extends Activity {
                 setLoading(false);
             }
             clearVisibleMouldValueViews();
-            content.removeAllViews();
+            if (!requestHadAlarmCache) {
+                content.removeAllViews();
+            }
             updateFixedAlarmSectionHeader();
             if (!result.ok) {
-                showEmpty(result.message);
+                if (requestHadAlarmCache) {
+                    toast("数据刷新失败，已保留上次告警结果");
+                } else {
+                    showEmpty(result.message);
+                }
                 return;
             }
             try {
@@ -1104,13 +1147,10 @@ public class MainActivity extends Activity {
                         historyAlarmTotal = total;
                     } else if (!alarmUnclearedOnly) {
                         String date = selectedAlarmDate();
-                        int totalVersion = ++alarmTotalRequestVersion;
+                        alarmTotalRequestVersion++;
                         boolean allowDecrease = allowAlarmTotalDecreaseOnce;
                         allowAlarmTotalDecreaseOnce = false;
                         updateTodayAlarmTotal(date, countSelectedDateAlarms(rows), allowDecrease);
-                        if (rows != null && rows.length() >= ALARM_PAGE_SIZE) {
-                            fetchAlarmDateTotalPage(date, 1, 0, totalVersion);
-                        }
                     }
                     updateAlarmAllChipText();
                     syncActiveAlarmState(rows, false, true);
@@ -1134,10 +1174,21 @@ public class MainActivity extends Activity {
                 if (currentTab != 1) {
                     addSectionTitle(currentTab == 0 && lowBatteryDeviceMode ? "低电设备列表" : tabTitles[currentTab] + "列表");
                 }
-                int added = renderListRows(rows);
-                if (isAlarmDateMode() && (added == 0 || renderedAlarmRowsAllActive(rows))) {
+                boolean needsDateScan = isAlarmDateMode() && (rows.length() >= ALARM_PAGE_SIZE
+                        || countSelectedDateAlarms(rows) == 0 || renderedAlarmRowsAllActive(rows));
+                if (needsDateScan) {
+                    if (!requestHadAlarmCache) {
+                        showAlarmScanProgress();
+                    }
                     scanAlarmDateRows(selectedAlarmDate(), requestVersion, rows);
                     return;
+                }
+                if (requestHadAlarmCache && currentTab == 1) {
+                    content.removeAllViews();
+                }
+                int added = renderListRows(rows);
+                if (currentTab == 1) {
+                    cacheAlarmRows(rows, currentAlarmDisplayTotal(rows), true);
                 }
                 if (added == 0) {
                     if (isAlarmDateMode()) {
@@ -1153,11 +1204,8 @@ public class MainActivity extends Activity {
     }
 
     private int renderListRows(JSONArray rows) {
-        if (currentTab == 1 && alarmHistoryAllMode) {
-            int added = 0;
-            added += renderAlarmRows(rows, true);
-            added += renderAlarmRows(rows, false);
-            return added;
+        if (currentTab == 1) {
+            return renderAlarmGroupedRows(rows);
         }
         int added = 0;
         for (int i = 0; i < rows.length(); i++) {
@@ -1171,6 +1219,19 @@ public class MainActivity extends Activity {
             }
         }
         return added;
+    }
+
+    private int currentAlarmDisplayTotal(JSONArray rows) {
+        if (alarmHistoryAllMode && historyAlarmTotal >= 0) {
+            return historyAlarmTotal;
+        }
+        if (alarmUnclearedOnly && lastAlarmTotal >= 0) {
+            return lastAlarmTotal;
+        }
+        if (todayAlarmTotal >= 0) {
+            return todayAlarmTotal;
+        }
+        return rows == null ? 0 : rows.length();
     }
 
     private int renderAlarmRows(JSONArray rows, boolean activeFirst) {
@@ -1256,20 +1317,50 @@ public class MainActivity extends Activity {
     }
 
     private void scanAlarmDateRows(String date, int requestVersion, JSONArray fallbackRows) {
-        scanAlarmDateRows(date, requestVersion, fallbackRows, 1, new JSONArray(), 0);
+        scanAlarmDateRows(date, requestVersion, fallbackRows, 1,
+                new LinkedHashMap<>(), new HashSet<>(), 0);
     }
 
-    private void scanAlarmDateRows(String date, int requestVersion, JSONArray fallbackRows, int pageNum, JSONArray matchedRows, int matchedCount) {
+    private void showAlarmScanProgress() {
+        content.removeAllViews();
+        LinearLayout progress = new LinearLayout(this);
+        progress.setOrientation(LinearLayout.HORIZONTAL);
+        progress.setGravity(Gravity.CENTER);
+        progress.setPadding(dp(12), dp(18), dp(12), dp(18));
+        ProgressBar indicator = new ProgressBar(this);
+        progress.addView(indicator, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        TextView message = meta("正在同步当日完整告警，请稍候…");
+        message.setTextSize(12);
+        LinearLayout.LayoutParams messageParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        messageParams.leftMargin = dp(8);
+        progress.addView(message, messageParams);
+        content.addView(progress);
+    }
+
+    private void scanAlarmDateRows(String date, int requestVersion, JSONArray fallbackRows, int pageNum,
+                                   LinkedHashMap<String, AlarmMouldGroup> matchedGroups,
+                                   Set<String> matchedKeys, int matchedCount) {
         if (token == null || date == null || date.length() == 0 || requestVersion != listRequestVersion || !isAlarmDateMode()) {
             return;
         }
-        String endpoint = tabEndpoints[1] + "?pageNum=" + pageNum + "&pageSize=" + ALARM_PAGE_SIZE;
+        String endpoint = buildAlarmDateEndpoint(date, pageNum, ALARM_DATE_SCAN_PAGE_SIZE);
         new ApiTask("GET", endpoint, null, true, result -> {
             if (requestVersion != listRequestVersion || !isAlarmDateMode() || !date.equals(selectedAlarmDate())) {
                 return;
             }
             if (!result.ok) {
-                showEmpty(result.message);
+                if (alarmPageCache.containsKey(currentAlarmPageCacheKey())) {
+                    toast("告警同步失败，已保留上次完整数据");
+                } else {
+                    content.removeAllViews();
+                    int added = fallbackRows == null ? 0 : renderListRows(fallbackRows);
+                    if (added == 0) {
+                        showEmpty(result.message);
+                    } else {
+                        toast("完整告警同步失败，暂显示最近告警");
+                    }
+                }
                 return;
             }
             try {
@@ -1285,39 +1376,46 @@ public class MainActivity extends Activity {
                         }
                         int compare = compareAlarmDate(item, date);
                         if (compare == 0) {
-                            nextCount++;
-                            if (matchedRows.length() < ALARM_PAGE_SIZE) {
-                                matchedRows.put(item);
+                            String key = alarmKey(item);
+                            if (matchedKeys.contains(key)) {
+                                continue;
                             }
+                            matchedKeys.add(key);
+                            nextCount++;
+                            addAlarmRowToGroups(matchedGroups, item);
                         } else if (compare < 0) {
                             sawOlder = true;
                         }
                     }
                 }
                 boolean reachedEnd = rows == null
-                        || rows.length() < ALARM_PAGE_SIZE
+                        || rows.length() < ALARM_DATE_SCAN_PAGE_SIZE
                         || pageNum >= MAX_ALARM_DATE_SCAN_PAGES
                         || sawOlder;
                 boolean reachedLimit = rows != null
-                        && rows.length() >= ALARM_PAGE_SIZE
+                        && rows.length() >= ALARM_DATE_SCAN_PAGE_SIZE
                         && pageNum >= MAX_ALARM_DATE_SCAN_PAGES
                         && !sawOlder;
                 if (nextCount > 0 || reachedEnd) {
-                    updateTodayAlarmTotal(date, nextCount, reachedEnd && nextCount == 0, reachedLimit);
+                    updateTodayAlarmTotal(date, nextCount, reachedEnd && !reachedLimit, reachedLimit);
                 }
                 if (rows != null
-                        && rows.length() >= ALARM_PAGE_SIZE
+                        && rows.length() >= ALARM_DATE_SCAN_PAGE_SIZE
                         && pageNum < MAX_ALARM_DATE_SCAN_PAGES
                         && !sawOlder) {
-                    scanAlarmDateRows(date, requestVersion, fallbackRows, pageNum + 1, matchedRows, nextCount);
+                    scanAlarmDateRows(date, requestVersion, fallbackRows, pageNum + 1,
+                            matchedGroups, matchedKeys, nextCount);
                     return;
                 }
                 content.removeAllViews();
-                int added = renderListRows(matchedRows);
+                List<AlarmMouldGroup> groups = sortedAlarmMouldGroups(matchedGroups);
+                int added = renderAlarmGroupedRows(groups);
                 if (added == 0 && fallbackRows != null && fallbackRows.length() > 0) {
-                    added = renderListRows(fallbackRows);
+                    groups = buildAlarmGroups(fallbackRows);
+                    added = renderAlarmGroupedRows(groups);
                     updateTodayAlarmTotal(date, added, false);
                 }
+                cacheAlarmGroups(groups, nextCount, reachedEnd && !reachedLimit);
                 if (added == 0) {
                     showEmpty(alarmListTitle() + " 暂无告警");
                 }
@@ -1382,9 +1480,10 @@ public class MainActivity extends Activity {
     }
 
     private void fetchAlarmCount(boolean redrawTabs) {
-        if (token == null) {
+        if (token == null || alarmCountRequestInFlight) {
             return;
         }
+        alarmCountRequestInFlight = true;
         String tokenSnapshot = token;
         int version = ++alarmCountRequestVersion;
         fetchAlarmCountPage(1, new JSONArray(), redrawTabs, version, tokenSnapshot);
@@ -1396,6 +1495,7 @@ public class MainActivity extends Activity {
                 return;
             }
             if (!result.ok) {
+                alarmCountRequestInFlight = false;
                 return;
             }
             try {
@@ -1410,9 +1510,11 @@ public class MainActivity extends Activity {
                     fetchAlarmCountPage(pageNum + 1, accumulatedRows, redrawTabs, version, tokenSnapshot);
                     return;
                 }
+                alarmCountRequestInFlight = false;
                 updateAlarmAllChipText();
                 syncActiveAlarmState(accumulatedRows, true, redrawTabs);
             } catch (Exception ignored) {
+                alarmCountRequestInFlight = false;
             }
         }).execute();
     }
@@ -1422,6 +1524,10 @@ public class MainActivity extends Activity {
         alarmTotalRequestVersion++;
         listRequestVersion++;
         loadingListRequestVersion++;
+        listRequestInFlight = false;
+        alarmCountRequestInFlight = false;
+        mouldPressureRequestInFlight = false;
+        mouldPressureRequestVersion++;
         unreadAlarmCount = 0;
         audibleAlarmCount = 0;
         lastAlarmTotal = -1;
@@ -1436,11 +1542,18 @@ public class MainActivity extends Activity {
         alarmMouldStateLockedOffline.clear();
         visibleMouldAlarmIcons.clear();
         expandedAlarmIds.clear();
+        clearAlarmGroupUiState();
+        alarmPageCache.clear();
         stopAlarmSoundLoop();
         stopAlarmSpeech();
         stopAlarmVibrationLoop();
         updateLauncherAlarmBadge();
         updateAlarmTabIconTint();
+    }
+
+    private void clearAlarmGroupUiState() {
+        expandedAlarmMouldGroups.clear();
+        expandedAlarmSensorGroups.clear();
     }
 
     private void appendRows(JSONArray target, JSONArray source) {
@@ -1718,12 +1831,30 @@ public class MainActivity extends Activity {
         String value = sensor == null ? "" : firstValue(sensor, "name", "deviceName");
         if (value.length() == 0) {
             value = alarm == null ? "" : firstValue(alarm, "deviceName", "sensorName", "name");
+            if (isAlarmSpeechTypeLabel(value)) {
+                return "";
+            }
         }
         String readable = readableNameForSpeech(value);
         if (readable.length() > 0 && !"-".equals(readable)) {
             return readable;
         }
         return "";
+    }
+
+    private boolean isAlarmSpeechTypeLabel(String value) {
+        String text = clean(value).replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+        return "超压".equals(text)
+                || "超压报警".equals(text)
+                || "超压告警".equals(text)
+                || "压力高".equals(text)
+                || "压力上限报警".equals(text)
+                || "低压".equals(text)
+                || "低压报警".equals(text)
+                || "低压告警".equals(text)
+                || "压力低".equals(text)
+                || "压力下限报警".equals(text)
+                || "overpressure".equals(text);
     }
 
     private String alarmSpeechSensorFallback(JSONObject alarm, JSONObject sensor) {
@@ -1790,7 +1921,12 @@ public class MainActivity extends Activity {
         if (text.contains("电量") || text.contains("battery")) {
             return "电量低";
         }
-        if (text.contains("上限") || text.contains("高") || text.contains("upper")) {
+        if (text.contains("上限")
+                || text.contains("超压")
+                || text.contains("高压")
+                || text.contains("压力高")
+                || text.contains("upper")
+                || text.contains("overpressure")) {
             return "压力高";
         }
         return "压力低";
@@ -2463,10 +2599,6 @@ public class MainActivity extends Activity {
         return currentTab == 1 && !alarmHistoryAllMode && !alarmUnclearedOnly;
     }
 
-    private boolean shouldKeepAlarmListStable() {
-        return currentTab == 1 && (alarmDateManuallySelected || alarmHistoryAllMode || alarmUnclearedOnly);
-    }
-
     private boolean matchesListRequestState(int requestTab, String requestAlarmDate, boolean requestHistoryAllMode, boolean requestUnclearedOnly, boolean requestDateManuallySelected) {
         if (currentTab != requestTab) {
             return false;
@@ -2875,10 +3007,9 @@ public class MainActivity extends Activity {
 
     private String alarmAllChipText() {
         if (alarmHistoryAllMode) {
-            return "全部报警 " + Math.max(historyAlarmTotal, 0);
+            return "全部报警";
         }
-        String prefix = selectedAlarmDate().equals(todayPrefix()) ? "今日全部 " : "日期全部 ";
-        return prefix + Math.max(todayAlarmTotal, 0) + (todayAlarmTotalHasMore ? "+" : "");
+        return selectedAlarmDate().equals(todayPrefix()) ? "今日全部" : "日期全部";
     }
 
     private void updateAlarmAllChipText() {
@@ -3683,6 +3814,7 @@ public class MainActivity extends Activity {
         macSearchInput = null;
         expandedMouldIds.clear();
         expandedAlarmIds.clear();
+        clearAlarmGroupUiState();
         expandedGatewayIds.clear();
         mouldDropdownDeviceCache.clear();
         offlineMouldMode = false;
@@ -3721,7 +3853,7 @@ public class MainActivity extends Activity {
     private LinearLayout settingsCard(String titleText, String subtitleText) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        card.setPadding(dp(10), dp(8), dp(10), dp(8));
         card.setBackground(roundedStroke(SURFACE, 14, 0xffdfe8f2));
         smoothElevation(card, 2);
 
@@ -3863,6 +3995,7 @@ public class MainActivity extends Activity {
                 }
                 expandedMouldIds.clear();
                 expandedAlarmIds.clear();
+                clearAlarmGroupUiState();
                 expandedGatewayIds.clear();
                 showHome();
             });
@@ -4135,7 +4268,13 @@ public class MainActivity extends Activity {
     }
 
     private void renderPressureMoulds(JSONArray mouldRows, int requestVersion) {
+        mouldPressureRequestInFlight = true;
+        int pressureRequestVersion = ++mouldPressureRequestVersion;
         new ApiTask("GET", "/yujing/device/list?pageNum=1&pageSize=1000", null, true, result -> {
+            if (pressureRequestVersion != mouldPressureRequestVersion) {
+                return;
+            }
+            mouldPressureRequestInFlight = false;
             if (requestVersion != listRequestVersion || currentTab != 2 || gatewayManagementMode) {
                 return;
             }
@@ -4913,7 +5052,7 @@ public class MainActivity extends Activity {
                         openedDeviceSwipeCard.animate().translationX(0).setDuration(120).start();
                         openedDeviceSwipeCard = null;
                     }
-                    return false;
+                    return true;
                 case MotionEvent.ACTION_MOVE:
                     float dx = event.getRawX() - startX[0];
                     float dy = event.getRawY() - startY[0];
@@ -4926,9 +5065,8 @@ public class MainActivity extends Activity {
                         view.setTranslationX(translation);
                         return true;
                     }
-                    return false;
+                    return true;
                 case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
                     if (dragging[0]) {
                         boolean open = view.getTranslationX() < -maxSwipe * 0.45f;
                         view.animate().translationX(open ? -maxSwipe : 0).setDuration(120).start();
@@ -4937,7 +5075,17 @@ public class MainActivity extends Activity {
                         dragging[0] = false;
                         return true;
                     }
-                    return false;
+                    view.performClick();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    if (dragging[0]) {
+                        boolean open = view.getTranslationX() < -maxSwipe * 0.45f;
+                        view.animate().translationX(open ? -maxSwipe : 0).setDuration(120).start();
+                        openedDeviceSwipeCard = open ? view : null;
+                        view.getParent().requestDisallowInterceptTouchEvent(false);
+                        dragging[0] = false;
+                    }
+                    return true;
                 default:
                     return false;
             }
@@ -4974,6 +5122,525 @@ public class MainActivity extends Activity {
             }
         }
         return "";
+    }
+
+    private int renderAlarmGroupedRows(JSONArray rows) {
+        return renderAlarmGroupedRows(buildAlarmGroups(rows));
+    }
+
+    private List<AlarmMouldGroup> buildAlarmGroups(JSONArray rows) {
+        LinkedHashMap<String, AlarmMouldGroup> grouped = new LinkedHashMap<>();
+        for (int i = 0; rows != null && i < rows.length(); i++) {
+            JSONObject alarm = rows.optJSONObject(i);
+            if (alarm == null
+                    || !matchesDeviceQuery(alarm)
+                    || !matchesSelectedAlarmDate(alarm)
+                    || !matchesAlarmFilter(alarm)) {
+                continue;
+            }
+            addAlarmRowToGroups(grouped, alarm);
+        }
+        return sortedAlarmMouldGroups(grouped);
+    }
+
+    private void addAlarmRowToGroups(LinkedHashMap<String, AlarmMouldGroup> grouped, JSONObject alarm) {
+        if (alarm == null) {
+            return;
+        }
+        ensureAlarmMouldStateLocked(alarm);
+        String mouldKey = alarmMouldGroupKey(alarm);
+        AlarmMouldGroup mouldGroup = grouped.get(mouldKey);
+        if (mouldGroup == null) {
+            mouldGroup = new AlarmMouldGroup(mouldKey);
+            grouped.put(mouldKey, mouldGroup);
+        }
+        addAlarmToMouldGroup(mouldGroup, alarm);
+    }
+
+    private List<AlarmMouldGroup> sortedAlarmMouldGroups(LinkedHashMap<String, AlarmMouldGroup> grouped) {
+        List<AlarmMouldGroup> groups = new ArrayList<>(grouped.values());
+        Collections.sort(groups, (left, right) -> {
+            int activeCompare = Integer.compare(right.activeCount, left.activeCount);
+            if (activeCompare != 0) {
+                return activeCompare;
+            }
+            return right.latestTime.compareTo(left.latestTime);
+        });
+        return groups;
+    }
+
+    private int renderAlarmGroupedRows(List<AlarmMouldGroup> groups) {
+        if (expandedAlarmMouldGroups.isEmpty() && !groups.isEmpty()) {
+            AlarmMouldGroup first = groups.get(0);
+            expandedAlarmMouldGroups.add(first.key);
+            List<AlarmSensorGroup> sensors = sortedAlarmSensorGroups(first);
+            if (!sensors.isEmpty()) {
+                expandedAlarmSensorGroups.add(alarmSensorGroupUiKey(first.key, sensors.get(0).key));
+            }
+        }
+        for (AlarmMouldGroup group : groups) {
+            content.addView(alarmMouldGroupCard(group), topMargin(dp(10)));
+        }
+        return groups.size();
+    }
+
+    private String currentAlarmPageCacheKey() {
+        String mode = alarmHistoryAllMode ? "history"
+                : alarmUnclearedOnly ? "uncleared"
+                : "date:" + selectedAlarmDate();
+        return accountScopePrefix() + "alarm-page:" + mode;
+    }
+
+    private void cacheAlarmRows(JSONArray rows, int total, boolean complete) {
+        cacheAlarmGroups(buildAlarmGroups(rows), total, complete);
+    }
+
+    private void cacheAlarmGroups(List<AlarmMouldGroup> groups, int total, boolean complete) {
+        if (currentTab != 1 || groups == null) {
+            return;
+        }
+        alarmPageCache.put(currentAlarmPageCacheKey(),
+                new AlarmPageCache(new ArrayList<>(groups), Math.max(0, total), complete));
+        while (alarmPageCache.size() > MAX_ALARM_PAGE_CACHE_ENTRIES) {
+            String oldestKey = alarmPageCache.keySet().iterator().next();
+            alarmPageCache.remove(oldestKey);
+        }
+    }
+
+    private boolean renderCachedAlarmPage() {
+        AlarmPageCache cache = alarmPageCache.get(currentAlarmPageCacheKey());
+        if (cache == null) {
+            return false;
+        }
+        content.removeAllViews();
+        if (alarmHistoryAllMode) {
+            historyAlarmTotal = cache.total;
+        } else if (alarmUnclearedOnly) {
+            lastAlarmTotal = cache.total;
+        } else {
+            updateTodayAlarmTotal(selectedAlarmDate(), cache.total, cache.complete, !cache.complete);
+        }
+        updateAlarmAllChipText();
+        updateFixedAlarmSectionHeader();
+        int added = renderAlarmGroupedRows(cache.groups);
+        if (added == 0) {
+            showEmpty(alarmListTitle() + " 暂无告警");
+        }
+        setLoading(false);
+        return System.currentTimeMillis() - cache.savedAt <= ALARM_PAGE_CACHE_FRESH_MS;
+    }
+
+    private void addAlarmToMouldGroup(AlarmMouldGroup group, JSONObject alarm) {
+        group.alarmCount++;
+        if (isActiveAlarm(alarm)) {
+            group.activeCount++;
+        }
+        String time = alarmRecordTime(alarm, null);
+        if (group.latestAlarm == null || time.compareTo(group.latestTime) > 0) {
+            group.latestTime = time;
+            group.latestAlarm = alarm;
+        }
+        JSONObject mould = alarm.optJSONObject("mould");
+        if (mould != null) {
+            group.number = firstNonEmpty(firstValue(mould, "number", "mouldNumber"), group.number);
+            group.name = firstNonEmpty(firstValue(mould, "name", "mouldName"), group.name);
+        }
+        if (group.number.length() == 0) {
+            group.number = cleanOptionPart(firstValue(alarm, "mouldNumber", "mould_number"));
+        }
+        if (group.name.length() == 0) {
+            group.name = cleanOptionPart(firstValue(alarm, "mouldName", "mould_name"));
+        }
+        JSONArray details = alarmDetails(alarm);
+        if (details == null || details.length() == 0) {
+            JSONObject fallback = new JSONObject();
+            try {
+                fallback.put("name", firstValue(alarm, "deviceName", "sensorName", "name"));
+                fallback.put("number", firstValue(alarm, "deviceNumber", "number", "mac", "macAddress"));
+                fallback.put("pressure", firstValue(alarm, "pressure", "realPressure", "value"));
+                fallback.put("lower", firstValue(alarm, "lower", "lowerLimit", "downLimit"));
+                fallback.put("upper", firstValue(alarm, "upper", "upperLimit", "upLimit"));
+            } catch (Exception ignored) {
+            }
+            addAlarmSensorPoint(group, alarm, fallback);
+            return;
+        }
+        for (int i = 0; i < details.length(); i++) {
+            JSONObject sensor = details.optJSONObject(i);
+            if (sensor != null) {
+                addAlarmSensorPoint(group, alarm, sensor);
+            }
+        }
+    }
+
+    private void addAlarmSensorPoint(AlarmMouldGroup mouldGroup, JSONObject alarm, JSONObject sensor) {
+        String sensorKey = firstValue(sensor, "id", "deviceId", "sensorId", "number", "deviceNumber", "mac", "macAddress");
+        if (sensorKey.length() == 0) {
+            sensorKey = alarmSensorSummaryName(sensor);
+        }
+        AlarmSensorGroup sensorGroup = mouldGroup.sensors.get(sensorKey);
+        if (sensorGroup == null) {
+            sensorGroup = new AlarmSensorGroup(sensorKey);
+            mouldGroup.sensors.put(sensorKey, sensorGroup);
+        }
+        String name = firstValue(sensor, "name", "deviceName", "sensorName");
+        if (name.length() > 0) {
+            sensorGroup.name = clean(name);
+        }
+        String mac = firstValue(sensor, "mac", "macAddress", "number", "deviceNumber");
+        if (mac.length() > 0) {
+            sensorGroup.mac = clean(mac);
+        }
+        String time = alarmRecordTime(alarm, sensor);
+        AlarmPoint point = new AlarmPoint(
+                alarm,
+                sensor,
+                time,
+                pressurePointValue(sensor, alarm, "pressure", "realPressure", "value"),
+                pressurePointValue(sensor, alarm, "lower", "lowerLimit", "downLimit"),
+                pressurePointValue(sensor, alarm, "upper", "upperLimit", "upLimit"),
+                isActiveAlarm(alarm),
+                alarmSpeechType(alarm, sensor)
+        );
+        sensorGroup.alarmCount++;
+        retainRecentAlarmPoint(sensorGroup.points, point);
+        if (point.active) {
+            sensorGroup.activeCount++;
+        }
+        if (sensorGroup.latestAlarm == null || time.compareTo(sensorGroup.latestTime) > 0) {
+            sensorGroup.latestTime = time;
+            sensorGroup.latestAlarm = alarm;
+            sensorGroup.latestSensor = sensor;
+        }
+    }
+
+    private void retainRecentAlarmPoint(List<AlarmPoint> points, AlarmPoint point) {
+        if (points.size() < MAX_CACHED_ALARM_POINTS_PER_SENSOR) {
+            points.add(point);
+            return;
+        }
+        int oldestIndex = 0;
+        for (int i = 1; i < points.size(); i++) {
+            if (points.get(i).time.compareTo(points.get(oldestIndex).time) < 0) {
+                oldestIndex = i;
+            }
+        }
+        if (point.time.compareTo(points.get(oldestIndex).time) > 0) {
+            points.set(oldestIndex, point);
+        }
+    }
+
+    private Double pressurePointValue(JSONObject sensor, JSONObject alarm, String... keys) {
+        String raw = firstValue(sensor, keys);
+        if (raw.length() == 0) {
+            raw = firstValue(alarm, keys);
+        }
+        return pressureToBar(raw);
+    }
+
+    private String alarmMouldGroupKey(JSONObject alarm) {
+        String id = alarmMouldId(alarm);
+        if (id.length() > 0) {
+            return "mould:" + id;
+        }
+        JSONArray details = alarmDetails(alarm);
+        JSONObject sensor = details == null ? null : details.optJSONObject(0);
+        String number = alarmMouldSummaryNumber(alarm, sensor);
+        return "mould-label:" + (number.length() == 0 ? "未关联模具" : number);
+    }
+
+    private List<AlarmSensorGroup> sortedAlarmSensorGroups(AlarmMouldGroup group) {
+        List<AlarmSensorGroup> sensors = new ArrayList<>(group.sensors.values());
+        Collections.sort(sensors, (left, right) -> {
+            int activeCompare = Integer.compare(right.activeCount, left.activeCount);
+            if (activeCompare != 0) {
+                return activeCompare;
+            }
+            return right.latestTime.compareTo(left.latestTime);
+        });
+        return sensors;
+    }
+
+    private View alarmMouldGroupCard(AlarmMouldGroup group) {
+        boolean expanded = expandedAlarmMouldGroups.contains(group.key);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        card.setBackground(roundedStroke(SURFACE, 14, 0xffd8e3ef));
+        smoothElevation(card, 2);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_alarm);
+        icon.setColorFilter(group.activeCount > 0 ? RED : GREEN);
+        icon.setPadding(dp(6), dp(6), dp(6), dp(6));
+        icon.setBackground(rounded(group.activeCount > 0 ? 0xfffff1f2 : 0xffecfdf5, 11));
+        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(34), dp(34));
+        iconParams.rightMargin = dp(8);
+        header.addView(icon, iconParams);
+
+        LinearLayout copy = new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
+        copy.setGravity(Gravity.CENTER_VERTICAL);
+        TextView number = new TextView(this);
+        number.setText("编号：" + firstNonEmpty(group.number, "未关联模具"));
+        number.setTextSize(13);
+        number.setTextColor(INK);
+        number.setTypeface(null, 1);
+        number.setSingleLine(true);
+        number.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(number);
+        TextView name = meta("名称：" + firstNonEmpty(group.name, "-"));
+        name.setTextSize(11);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(name);
+        String countScope = isAlarmDateMode()
+                ? (selectedAlarmDate().equals(todayPrefix()) ? "今日共" : "当日共")
+                : "当前加载";
+        TextView summary = meta(group.sensors.size() + "个传感器 · " + countScope + group.alarmCount + "条告警");
+        summary.setTextSize(10);
+        summary.setPadding(0, dp(1), 0, 0);
+        copy.addView(summary);
+        header.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        if (group.latestAlarm != null) {
+            TextView state = alarmMouldStateChip(group.latestAlarm);
+            LinearLayout.LayoutParams stateParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(22));
+            stateParams.leftMargin = dp(5);
+            header.addView(state, stateParams);
+        }
+        TextView count = alarmCountChip(group.activeCount > 0 ? "未消除 " + group.activeCount : "已消除", group.activeCount > 0);
+        LinearLayout.LayoutParams countParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(22));
+        countParams.leftMargin = dp(5);
+        header.addView(count, countParams);
+        TextView arrow = foldArrow(expanded);
+        LinearLayout.LayoutParams arrowParams = new LinearLayout.LayoutParams(dp(26), dp(26));
+        arrowParams.leftMargin = dp(5);
+        header.addView(arrow, arrowParams);
+        card.addView(header);
+
+        LinearLayout detail = new LinearLayout(this);
+        detail.setOrientation(LinearLayout.VERTICAL);
+        detail.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        if (expanded) {
+            populateAlarmMouldGroupContent(detail, group);
+        }
+        card.addView(detail);
+        header.setOnClickListener(v -> {
+            boolean show = detail.getVisibility() != View.VISIBLE;
+            detail.setVisibility(show ? View.VISIBLE : View.GONE);
+            arrow.setText(show ? "▲" : "▼");
+            if (show) {
+                expandedAlarmMouldGroups.add(group.key);
+                if (detail.getChildCount() == 0) {
+                    populateAlarmMouldGroupContent(detail, group);
+                }
+            } else {
+                expandedAlarmMouldGroups.remove(group.key);
+            }
+        });
+        return card;
+    }
+
+    private TextView alarmCountChip(String text, boolean active) {
+        TextView chip = new TextView(this);
+        chip.setText(text);
+        chip.setTextSize(10);
+        chip.setGravity(Gravity.CENTER);
+        chip.setSingleLine(true);
+        chip.setTextColor(active ? 0xffdc2626 : 0xff047857);
+        chip.setPadding(dp(7), 0, dp(7), 0);
+        chip.setBackground(roundedStroke(active ? 0xfffff1f2 : 0xffecfdf5, 10, active ? 0xfffca5a5 : 0xffa7f3d0));
+        return chip;
+    }
+
+    private void populateAlarmMouldGroupContent(LinearLayout container, AlarmMouldGroup group) {
+        container.removeAllViews();
+        List<AlarmSensorGroup> sensors = sortedAlarmSensorGroups(group);
+        for (AlarmSensorGroup sensor : sensors) {
+            container.addView(alarmSensorGroupCard(group, sensor), topMargin(dp(7)));
+        }
+        if (group.latestAlarm != null) {
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            TextView limit = alarmCompactAction("修改上下限");
+            limit.setOnClickListener(v -> showAlarmLimitDialog(group.latestAlarm));
+            LinearLayout.LayoutParams limitParams = new LinearLayout.LayoutParams(0, dp(30), 1);
+            limitParams.rightMargin = dp(5);
+            actions.addView(limit, limitParams);
+            TextView mute = alarmCompactAction("屏蔽无气压告警");
+            mute.setOnClickListener(v -> muteZeroPressureAlarmSensors(group.latestAlarm));
+            LinearLayout.LayoutParams muteParams = new LinearLayout.LayoutParams(0, dp(30), 1);
+            muteParams.leftMargin = dp(5);
+            actions.addView(mute, muteParams);
+            container.addView(actions, topMargin(dp(6)));
+        }
+    }
+
+    private View alarmSensorGroupCard(AlarmMouldGroup mould, AlarmSensorGroup sensor) {
+        String uiKey = alarmSensorGroupUiKey(mould.key, sensor.key);
+        boolean expanded = expandedAlarmSensorGroups.contains(uiKey);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(8), dp(6), dp(8), dp(6));
+        panel.setBackground(roundedStroke(0xfffbfdff, 10, 0xffdfe8f2));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView dot = new TextView(this);
+        dot.setText("●");
+        dot.setTextSize(13);
+        dot.setTextColor(sensor.activeCount > 0 ? AMBER : GREEN);
+        header.addView(dot, new LinearLayout.LayoutParams(dp(20), ViewGroup.LayoutParams.WRAP_CONTENT));
+        AlarmPoint latest = latestAlarmPoint(sensor);
+        String latestPressure = latest == null || latest.pressure == null ? "-" : pressureWithUnit(trimNumber(latest.pressure));
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(this);
+        title.setText(firstNonEmpty(sensor.name, "未知传感器"));
+        title.setTextSize(13);
+        title.setTextColor(INK);
+        title.setTypeface(null, 1);
+        labels.addView(title);
+        TextView mac = meta("MAC：" + firstNonEmpty(sensor.mac, "-")
+                + "  ·  " + (latest == null ? "压力告警" : latest.type)
+                + "  ·  最近 " + latestPressure);
+        mac.setTextSize(10);
+        mac.setPadding(0, dp(1), 0, 0);
+        labels.addView(mac);
+        header.addView(labels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView count = alarmCountChip(sensor.alarmCount + "条", sensor.activeCount > 0);
+        header.addView(count, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(22)));
+        TextView arrow = foldArrow(expanded);
+        LinearLayout.LayoutParams arrowParams = new LinearLayout.LayoutParams(dp(25), dp(25));
+        arrowParams.leftMargin = dp(6);
+        header.addView(arrow, arrowParams);
+        panel.addView(header);
+
+        LinearLayout detail = new LinearLayout(this);
+        detail.setOrientation(LinearLayout.VERTICAL);
+        detail.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        if (expanded) {
+            populateAlarmSensorDetails(detail, sensor);
+        }
+        panel.addView(detail);
+        header.setOnClickListener(v -> {
+            boolean show = detail.getVisibility() != View.VISIBLE;
+            detail.setVisibility(show ? View.VISIBLE : View.GONE);
+            arrow.setText(show ? "▲" : "▼");
+            if (show) {
+                expandedAlarmSensorGroups.add(uiKey);
+                populateAlarmSensorDetails(detail, sensor);
+            } else {
+                expandedAlarmSensorGroups.remove(uiKey);
+            }
+        });
+        return panel;
+    }
+
+    private void populateAlarmSensorDetails(LinearLayout container, AlarmSensorGroup sensor) {
+        container.removeAllViews();
+        List<AlarmPoint> newest = new ArrayList<>(sensor.points);
+        Collections.sort(newest, (left, right) -> right.time.compareTo(left.time));
+        for (int i = 0; i < Math.min(2, newest.size()); i++) {
+            container.addView(alarmRecordRow(newest.get(i)), topMargin(dp(4)));
+        }
+        String recordText = sensor.alarmCount > sensor.points.size()
+                ? "查看最近" + sensor.points.size() + "条（共" + sensor.alarmCount + "条）"
+                : "查看" + sensor.alarmCount + "条记录";
+        TextView all = alarmCompactAction(recordText);
+        all.setOnClickListener(v -> showAlarmSensorRecords(sensor));
+        container.addView(all, fixedTop(ViewGroup.LayoutParams.MATCH_PARENT, dp(29), dp(5)));
+    }
+
+    private View alarmRecordRow(AlarmPoint point) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(7), dp(4), dp(7), dp(4));
+        row.setBackground(roundedStroke(0xffffffff, 7, 0xffe5edf6));
+        TextView time = meta(shortAlarmTime(point.time));
+        time.setTextSize(10);
+        time.setPadding(0, 0, 0, 0);
+        row.addView(time, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView type = meta(point.type);
+        type.setTextSize(10);
+        type.setTextColor(AMBER);
+        type.setPadding(0, 0, 0, 0);
+        row.addView(type, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView pressure = meta(point.pressure == null ? "-" : pressureWithUnit(trimNumber(point.pressure)));
+        pressure.setTextSize(10);
+        pressure.setTextColor(point.active ? RED : INK);
+        pressure.setPadding(0, 0, 0, 0);
+        row.addView(pressure, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView state = alarmCountChip(point.active ? "未消除" : "已消除", point.active);
+        row.addView(state, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(19)));
+        return swipeDeleteAlarmRow(point.alarm, row);
+    }
+
+    private TextView alarmCompactAction(String text) {
+        TextView action = new TextView(this);
+        action.setText(text + "  ›");
+        action.setTextSize(11);
+        action.setTextColor(BLUE);
+        action.setGravity(Gravity.CENTER);
+        action.setTypeface(null, 1);
+        action.setBackground(roundedStroke(0xffffffff, 8, 0xffcbdcf0));
+        return action;
+    }
+
+    private void showAlarmSensorRecords(AlarmSensorGroup sensor) {
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(12), dp(4), dp(12), dp(8));
+        List<AlarmPoint> points = new ArrayList<>(sensor.points);
+        Collections.sort(points, (left, right) -> right.time.compareTo(left.time));
+        for (int i = 0; i < Math.min(points.size(), 100); i++) {
+            list.addView(alarmRecordRow(points.get(i)), topMargin(dp(5)));
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(firstNonEmpty(sensor.name, "传感器") + " - 告警记录")
+                .setView(scroll)
+                .setNegativeButton("关闭", null)
+                .create();
+        showStyledDialog(dialog);
+    }
+
+    private AlarmPoint latestAlarmPoint(AlarmSensorGroup group) {
+        AlarmPoint latest = null;
+        for (AlarmPoint point : group.points) {
+            if (latest == null || point.time.compareTo(latest.time) > 0) {
+                latest = point;
+            }
+        }
+        return latest;
+    }
+
+    private String alarmSensorGroupUiKey(String mouldKey, String sensorKey) {
+        return mouldKey + "|sensor:" + sensorKey;
+    }
+
+    private String alarmRecordTime(JSONObject alarm, JSONObject sensor) {
+        String time = sensor == null ? "" : firstValue(sensor, "createTime", "create_time", "alarmTime");
+        if (time.length() == 0) {
+            time = firstValue(alarm, "createTime", "create_time", "alarmTime", "updateTime", "update_time");
+        }
+        return cleanOptionPart(time);
+    }
+
+    private String shortAlarmTime(String time) {
+        if (time == null || time.length() == 0) {
+            return "-";
+        }
+        String normalized = time.replace("T", " ");
+        return normalized.length() >= 19 ? normalized.substring(11, 19) : normalized;
     }
 
     private View alarmDisplayCard(JSONObject item) {
@@ -5178,6 +5845,7 @@ public class MainActivity extends Activity {
             ((ViewGroup) rowView.getParent()).removeView(rowView);
         }
         applyLocalAlarmDeleteCounters(item);
+        alarmPageCache.remove(currentAlarmPageCacheKey());
         allowAlarmTotalDecreaseOnce = true;
         loadList(false);
         fetchAlarmCount(true);
@@ -6341,13 +7009,25 @@ public class MainActivity extends Activity {
     }
 
     private boolean hasPositiveRealtimePressure(JSONObject device) {
-        Double pressure = device == null ? null : pressureToBar(device.optString("pressure"));
+        Double pressure = device == null ? null : pressureToBar(firstValue(
+                device,
+                "pressure",
+                "realPressure",
+                "currentPressure",
+                "value"
+        ));
         return pressure != null && pressure > 0.005d;
     }
 
+    private String currentLowerLimitStorage(JSONObject device) {
+        if (device == null) {
+            return "";
+        }
+        return storagePressureValue(firstValue(device, "lower", "lowerLimit", "downLimit"));
+    }
+
     private boolean hasMutedLowerLimit(JSONObject device) {
-        return isZeroPressureInput(device == null ? "" : device.optString("lower"))
-                && storedLowerLimitBackupStorage(device).length() > 0;
+        return storedLowerLimitBackupStorage(device).length() > 0;
     }
 
     private void restoreLowerLimitIfPressureReturned(JSONObject device) {
@@ -6363,10 +7043,20 @@ public class MainActivity extends Activity {
             clearLowerLimitBackup(device);
             return;
         }
+        String currentLower = currentLowerLimitStorage(device);
+        if (currentLower.length() > 0 && !isZeroPressureInput(currentLower)) {
+            // 后台已恢复或人工修改了下限时，只清理旧备份，避免覆盖新的设置。
+            clearLowerLimitBackup(device);
+            return;
+        }
         restoringLowerLimitKeys.add(key);
         putDeviceLowerLimit(device, backup, result -> {
             restoringLowerLimitKeys.remove(key);
             if (result.ok && apiBusinessOk(result)) {
+                try {
+                    device.put("lower", backup);
+                } catch (Exception ignored) {
+                }
                 clearLowerLimitBackup(device);
                 refreshVisibleMouldPressureValues();
             }
@@ -6412,6 +7102,40 @@ public class MainActivity extends Activity {
         pressure.setText("实时压力：" + pressureWithUnit(device.optString("pressure")));
         standard.setText("静止压力：" + pressureWithUnit(staticPressureText(device)));
         battery.setText("电池电量：" + batteryText(device));
+    }
+
+    private void fillAlarmLimitSensorFields(JSONObject device, EditText lower, EditText upper, TextView sensorInfo) {
+        if (device == null) {
+            lower.setText("");
+            upper.setText("");
+            sensorInfo.setText("实时压力：-  ·  电量：-");
+            return;
+        }
+        lower.setText(pressureInputValue(device.optString("lower")));
+        upper.setText(pressureInputValue(device.optString("upper")));
+        sensorInfo.setText("实时压力：" + pressureWithUnit(device.optString("pressure")) + "  ·  电量：" + batteryText(device));
+    }
+
+    private LinearLayout compactLimitInputs(EditText lower, EditText upper) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams lowerParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        lowerParams.rightMargin = dp(5);
+        row.addView(compactLimitColumn("报警下限 (" + pressureUnitLabel() + ")", lower), lowerParams);
+        LinearLayout.LayoutParams upperParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        upperParams.leftMargin = dp(5);
+        row.addView(compactLimitColumn("报警上限 (" + pressureUnitLabel() + ")", upper), upperParams);
+        return row;
+    }
+
+    private LinearLayout compactLimitColumn(String title, EditText input) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        TextView caption = meta(title);
+        caption.setTextSize(10);
+        column.addView(caption);
+        column.addView(input, fixedTop(ViewGroup.LayoutParams.MATCH_PARENT, dp(40), dp(3)));
+        return column;
     }
 
     private String batteryText(JSONObject device) {
@@ -6479,10 +7203,17 @@ public class MainActivity extends Activity {
     }
 
     private void refreshVisibleMouldPressureValues() {
-        if (visiblePressureViews.size() == 0 && visibleStandardViews.size() == 0 && visibleUpdateViews.size() == 0) {
+        if (mouldPressureRequestInFlight
+                || (visiblePressureViews.size() == 0 && visibleStandardViews.size() == 0 && visibleUpdateViews.size() == 0)) {
             return;
         }
+        mouldPressureRequestInFlight = true;
+        int requestVersion = ++mouldPressureRequestVersion;
         new ApiTask("GET", "/yujing/device/list?pageNum=1&pageSize=1000", null, true, result -> {
+            if (requestVersion != mouldPressureRequestVersion) {
+                return;
+            }
+            mouldPressureRequestInFlight = false;
             if (!result.ok) {
                 return;
             }
@@ -6705,7 +7436,7 @@ public class MainActivity extends Activity {
             if (device == null || !isZeroRealtimePressure(device)) {
                 continue;
             }
-            String lower = storagePressureValue(device.optString("lower"));
+            String lower = currentLowerLimitStorage(device);
             if (lower.length() == 0 || isZeroPressureInput(lower)) {
                 continue;
             }
@@ -6719,7 +7450,7 @@ public class MainActivity extends Activity {
         final int[] remaining = {total};
         final int[] success = {0};
         for (JSONObject device : devices) {
-            String originalLower = storagePressureValue(device.optString("lower"));
+            String originalLower = currentLowerLimitStorage(device);
             if (originalLower.length() > 0 && !isZeroPressureInput(originalLower)) {
                 saveLowerLimitBackupStorage(device, originalLower);
             }
@@ -6768,16 +7499,37 @@ public class MainActivity extends Activity {
     private JSONObject mergeAlarmSensor(JSONObject alarmSensor, JSONObject device) {
         try {
             JSONObject merged = new JSONObject(device.toString());
-            // 告警详情里的压力/上下限是触发时刻数据，优先展示；设备对象负责提供保存接口需要的完整字段。
+            // 设备接口有时只返回编号和压力，保留告警快照里的气路名称供上下限弹窗显示。
+            String name = firstValue(device, "name", "deviceName", "sensorName");
+            if (name.length() == 0) {
+                name = firstValue(alarmSensor, "name", "deviceName", "sensorName");
+            }
+            if (name.length() > 0) {
+                merged.put("name", name);
+            }
+            String number = firstValue(device, "number", "deviceNumber", "mac", "macAddress");
+            if (number.length() == 0) {
+                number = firstValue(alarmSensor, "number", "deviceNumber", "mac", "macAddress");
+            }
+            if (number.length() > 0) {
+                merged.put("number", number);
+            }
+            // 告警压力保留触发时快照；上下限必须优先展示设备当前值，避免保存后又被旧告警快照覆盖。
             String pressure = firstValue(alarmSensor, "pressure", "realPressure", "value");
             if (pressure.length() > 0) {
                 merged.put("pressure", pressure);
             }
-            String lower = firstValue(alarmSensor, "lower", "lowerLimit", "downLimit");
+            String lower = firstValue(device, "lower", "lowerLimit", "downLimit");
+            if (lower.length() == 0) {
+                lower = firstValue(alarmSensor, "lower", "lowerLimit", "downLimit");
+            }
             if (lower.length() > 0) {
                 merged.put("lower", lower);
             }
-            String upper = firstValue(alarmSensor, "upper", "upperLimit", "upLimit");
+            String upper = firstValue(device, "upper", "upperLimit", "upLimit");
+            if (upper.length() == 0) {
+                upper = firstValue(alarmSensor, "upper", "upperLimit", "upLimit");
+            }
             if (upper.length() > 0) {
                 merged.put("upper", upper);
             }
@@ -6794,7 +7546,7 @@ public class MainActivity extends Activity {
         }
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(14), dp(6), dp(14), dp(8));
+        form.setPadding(dp(12), dp(2), dp(12), dp(4));
 
         List<OptionItem> options = new ArrayList<>();
         for (int i = 0; i < sensors.size(); i++) {
@@ -6806,35 +7558,28 @@ public class MainActivity extends Activity {
         Spinner sensorSpinner = spinner(options, options.get(0).value);
         EditText lower = input("报警下限", false);
         EditText upper = input("报警上限", false);
-        TextView pressure = meta("实时压力：-");
-        TextView standard = meta("静止压力：-");
-        TextView battery = meta("电池电量：-");
+        TextView sensorInfo = meta("实时压力：-  ·  电量：-");
+        sensorInfo.setTextSize(11);
 
         form.addView(label("报警传感器"));
-        form.addView(sensorSpinner, fixedTop(ViewGroup.LayoutParams.MATCH_PARENT, dp(44), dp(2)));
-        form.addView(pressure, topMargin(dp(8)));
-        form.addView(standard, topMargin(dp(2)));
-        form.addView(battery, topMargin(dp(2)));
-        form.addView(label("报警下限 (" + pressureUnitLabel() + ")"));
-        form.addView(lower, fixedTop(ViewGroup.LayoutParams.MATCH_PARENT, dp(44), dp(4)));
-        form.addView(label("报警上限 (" + pressureUnitLabel() + ")"));
-        form.addView(upper, fixedTop(ViewGroup.LayoutParams.MATCH_PARENT, dp(44), dp(4)));
+        form.addView(sensorSpinner, fixedTop(ViewGroup.LayoutParams.MATCH_PARENT, dp(40), dp(2)));
+        form.addView(sensorInfo, topMargin(dp(6)));
+        form.addView(compactLimitInputs(lower, upper), topMargin(dp(7)));
 
         sensorSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 JSONObject sensor = position >= 0 && position < sensors.size() ? sensors.get(position) : null;
-                fillMouldLimitSensorFields(sensor, lower, upper, pressure, standard, battery);
+                fillAlarmLimitSensorFields(sensor, lower, upper, sensorInfo);
             }
 
             @Override
             public void onNothingSelected(AdapterView<?> parent) {
             }
         });
-        fillMouldLimitSensorFields(sensors.get(0), lower, upper, pressure, standard, battery);
+        fillAlarmLimitSensorFields(sensors.get(0), lower, upper, sensorInfo);
 
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("告警传感器 - 上下限修改")
                 .setView(form)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("保存", (dialogInterface, which) -> {
@@ -7307,24 +8052,26 @@ public class MainActivity extends Activity {
     private void showDeviceLimitDialog(JSONObject device) {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(14), dp(6), dp(14), dp(8));
+        form.setPadding(dp(12), dp(2), dp(12), dp(4));
 
-        TextView pressure = meta("实时压力：" + pressureWithUnit(device.optString("pressure")));
-        TextView standard = meta("静止压力：" + pressureWithUnit(staticPressureText(device)));
+        String deviceName = firstNonEmpty(firstValue(device, "name", "deviceName", "sensorName"), "未命名传感器");
+        String deviceMac = firstNonEmpty(firstValue(device, "number", "deviceNumber", "mac", "macAddress"), "-");
+        TextView name = meta(deviceName);
+        name.setTextSize(14);
+        name.setTextColor(INK);
+        name.setTypeface(null, 1);
+        TextView summary = meta("MAC：" + deviceMac + "  ·  实时：" + pressureWithUnit(device.optString("pressure")));
+        summary.setTextSize(11);
         EditText lower = input("报警下限", false);
         lower.setText(pressureInputValue(device.optString("lower")));
         EditText upper = input("报警上限", false);
         upper.setText(pressureInputValue(device.optString("upper")));
 
-        form.addView(pressure);
-        form.addView(standard, topMargin(dp(2)));
-        form.addView(label("报警下限 (" + pressureUnitLabel() + ")"));
-        form.addView(lower, fixedTop(ViewGroup.LayoutParams.MATCH_PARENT, dp(44), dp(4)));
-        form.addView(label("报警上限 (" + pressureUnitLabel() + ")"));
-        form.addView(upper, fixedTop(ViewGroup.LayoutParams.MATCH_PARENT, dp(44), dp(4)));
+        form.addView(name);
+        form.addView(summary, topMargin(dp(3)));
+        form.addView(compactLimitInputs(lower, upper), topMargin(dp(8)));
 
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(primaryTitle(device) + " - 上下限修改")
                 .setView(form)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("保存", (d, which) -> saveDeviceLimits(device, lower.getText().toString().trim(), upper.getText().toString().trim()))
@@ -7335,14 +8082,25 @@ public class MainActivity extends Activity {
     private void saveDeviceLimits(JSONObject device, String lower, String upper) {
         setLoading(true);
         try {
+            String lowerStorageValue = pressureInputToStorageValue(lower);
+            String upperStorageValue = pressureInputToStorageValue(upper);
             JSONObject body = new JSONObject(device.toString());
-            body.put("lower", pressureInputToStorageValue(lower));
-            body.put("upper", pressureInputToStorageValue(upper));
+            body.put("lower", lowerStorageValue);
+            body.put("upper", upperStorageValue);
             new ApiTask("PUT", "/yujing/device", body.toString(), true, result -> {
                 setLoading(false);
                 if (!result.ok) {
                     toast(result.message);
                     return;
+                }
+                if (!apiBusinessOk(result)) {
+                    toast("保存上下限失败");
+                    return;
+                }
+                try {
+                    device.put("lower", lowerStorageValue);
+                    device.put("upper", upperStorageValue);
+                } catch (Exception ignored) {
                 }
                 if (!isZeroPressureInput(lower)) {
                     clearLowerLimitBackup(device);
@@ -7588,6 +8346,20 @@ public class MainActivity extends Activity {
                 sensorListHeight
         ));
 
+        final int[] pageIndex = {0};
+        LinearLayout pagination = new LinearLayout(this);
+        pagination.setOrientation(LinearLayout.HORIZONTAL);
+        pagination.setGravity(Gravity.CENTER_VERTICAL);
+        pagination.setPadding(0, dp(8), 0, 0);
+        Button previousPage = smallButton("上一页");
+        TextView pageIndicator = meta("");
+        pageIndicator.setGravity(Gravity.CENTER);
+        Button nextPage = smallButton("下一页");
+        pagination.addView(previousPage, new LinearLayout.LayoutParams(dp(76), dp(36)));
+        pagination.addView(pageIndicator, new LinearLayout.LayoutParams(0, dp(36), 1));
+        pagination.addView(nextPage, new LinearLayout.LayoutParams(dp(76), dp(36)));
+        panel.addView(pagination);
+
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.CENTER);
@@ -7604,18 +8376,36 @@ public class MainActivity extends Activity {
         actions.addView(closeButton, closeLp);
         panel.addView(actions);
 
-        Runnable renderRows = () -> {
-            renderAddMouldSensorPickerRows(rows, sensors, drafts, selectedSensors, picker, unboundOnly[0]);
+        final Runnable[] renderRows = new Runnable[1];
+        renderRows[0] = () -> {
+            int availableCount = countAvailableAddMouldSensors(sensors, drafts, unboundOnly[0]);
+            int pageCount = Math.max(1, (availableCount + SENSOR_PICKER_PAGE_SIZE - 1) / SENSOR_PICKER_PAGE_SIZE);
+            pageIndex[0] = Math.max(0, Math.min(pageIndex[0], pageCount - 1));
+            renderAddMouldSensorPickerRows(rows, sensors, drafts, selectedSensors, picker, unboundOnly[0], pageIndex[0]);
+            pageIndicator.setText(availableCount == 0 ? "0 条" : "第 " + (pageIndex[0] + 1) + " / " + pageCount + " 页");
+            previousPage.setEnabled(pageIndex[0] > 0);
+            nextPage.setEnabled(pageIndex[0] + 1 < pageCount);
             unboundOnlyButton.setText(unboundOnly[0] ? "显示全部" : "未绑定");
             styleButton(unboundOnlyButton, unboundOnly[0] ? 0xfffffbeb : 0xffecfdf5,
                     unboundOnly[0] ? 0xffb45309 : 0xff059669,
                     unboundOnly[0] ? 0xfffde68a : 0xffbbf7d0);
         };
+        previousPage.setOnClickListener(v -> {
+            if (pageIndex[0] > 0) {
+                pageIndex[0]--;
+                renderRows[0].run();
+            }
+        });
+        nextPage.setOnClickListener(v -> {
+            pageIndex[0]++;
+            renderRows[0].run();
+        });
         unboundOnlyButton.setOnClickListener(v -> {
             unboundOnly[0] = !unboundOnly[0];
-            renderRows.run();
+            pageIndex[0] = 0;
+            renderRows[0].run();
         });
-        renderRows.run();
+        renderRows[0].run();
 
         picker[0] = new AlertDialog.Builder(this)
                 .setTitle("选择传感器")
@@ -7633,9 +8423,13 @@ public class MainActivity extends Activity {
                                                 List<AddMouldSensorDraft> drafts,
                                                 LinearLayout selectedSensors,
                                                 AlertDialog[] picker,
-                                                boolean unboundOnly) {
+                                                boolean unboundOnly,
+                                                int pageIndex) {
         rows.removeAllViews();
-        int visibleCount = 0;
+        int availableIndex = 0;
+        int renderedCount = 0;
+        int pageStart = Math.max(0, pageIndex) * SENSOR_PICKER_PAGE_SIZE;
+        int pageEnd = pageStart + SENSOR_PICKER_PAGE_SIZE;
         for (int i = 0; i < sensors.size(); i++) {
             JSONObject sensor = sensors.get(i);
             if (isSensorAlreadySelected(sensor, drafts)) {
@@ -7644,7 +8438,12 @@ public class MainActivity extends Activity {
             if (unboundOnly && isSensorBoundToMould(sensor)) {
                 continue;
             }
-            visibleCount++;
+            if (availableIndex < pageStart || availableIndex >= pageEnd) {
+                availableIndex++;
+                continue;
+            }
+            availableIndex++;
+            renderedCount++;
             TextView row = sensorPickRow(sensor);
             row.setOnClickListener(v -> {
                 if (isSensorBoundToMould(sensor)) {
@@ -7669,9 +8468,26 @@ public class MainActivity extends Activity {
             });
             rows.addView(row, topMargin(dp(8)));
         }
-        if (visibleCount == 0) {
+        if (renderedCount == 0) {
             rows.addView(meta(unboundOnly ? "暂无未绑定传感器" : "可选传感器已全部添加"), topMargin(dp(10)));
         }
+    }
+
+    private int countAvailableAddMouldSensors(List<JSONObject> sensors,
+                                               List<AddMouldSensorDraft> drafts,
+                                               boolean unboundOnly) {
+        int count = 0;
+        for (int i = 0; i < sensors.size(); i++) {
+            JSONObject sensor = sensors.get(i);
+            if (isSensorAlreadySelected(sensor, drafts)) {
+                continue;
+            }
+            if (unboundOnly && isSensorBoundToMould(sensor)) {
+                continue;
+            }
+            count++;
+        }
+        return count;
     }
 
     private String addMouldSensorPickerStats(List<JSONObject> sensors) {
@@ -9357,6 +10173,74 @@ public class MainActivity extends Activity {
                     && occupiedMouldIds.contains(mouldId)) {
                 moulds.remove(i);
             }
+        }
+    }
+
+    private static class AlarmMouldGroup {
+        final String key;
+        final LinkedHashMap<String, AlarmSensorGroup> sensors = new LinkedHashMap<>();
+        String number = "";
+        String name = "";
+        String latestTime = "";
+        JSONObject latestAlarm;
+        int alarmCount;
+        int activeCount;
+
+        AlarmMouldGroup(String key) {
+            this.key = key;
+        }
+    }
+
+    private static class AlarmSensorGroup {
+        final String key;
+        final List<AlarmPoint> points = new ArrayList<>();
+        String name = "";
+        String mac = "";
+        String latestTime = "";
+        JSONObject latestAlarm;
+        JSONObject latestSensor;
+        int alarmCount;
+        int activeCount;
+
+        AlarmSensorGroup(String key) {
+            this.key = key;
+        }
+    }
+
+    private static class AlarmPageCache {
+        final List<AlarmMouldGroup> groups;
+        final int total;
+        final boolean complete;
+        final long savedAt;
+
+        AlarmPageCache(List<AlarmMouldGroup> groups, int total, boolean complete) {
+            this.groups = groups;
+            this.total = total;
+            this.complete = complete;
+            this.savedAt = System.currentTimeMillis();
+        }
+    }
+
+    private static class AlarmPoint {
+        final JSONObject alarm;
+        final JSONObject sensor;
+        final String time;
+        final Double pressure;
+        final Double lower;
+        final Double upper;
+        final boolean active;
+        final String type;
+
+        AlarmPoint(JSONObject alarm, JSONObject sensor, String time, Double pressure, Double lower, Double upper,
+                   boolean active, String type) {
+            this.alarm = alarm;
+            this.sensor = sensor;
+            this.time = time == null ? "" : time;
+            this.pressure = pressure;
+            this.lower = lower;
+            this.upper = upper;
+            this.active = active;
+            this.type = type == null ? "压力告警" : type;
         }
     }
 
