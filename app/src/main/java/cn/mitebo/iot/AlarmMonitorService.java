@@ -26,9 +26,9 @@ import org.json.JSONTokener;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.text.SimpleDateFormat;
-import java.util.Date;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,7 +42,6 @@ public class AlarmMonitorService extends Service {
     private static final String PREF_OFFLINE_MOULD_ALARM_SOUND = "offline_mould_alarm_sound";
     private static final String PREF_BACKGROUND_ALARM_MONITOR = "background_alarm_monitor";
     private static final String PREF_OFFLINE_ALARM_MOULD_IDS = "offline_alarm_mould_ids";
-    private static final String APP_EXPIRE_AT = "2026-08-31 23:59:59";
     private static final String ALARM_CHANNEL_ID = "alarm_badge";
     private static final String MONITOR_CHANNEL_ID = "alarm_monitor";
     private static final int ALARM_NOTIFICATION_ID = 1024;
@@ -264,12 +263,7 @@ public class AlarmMonitorService extends Service {
     }
 
     private boolean isAppExpired() {
-        try {
-            Date expireAt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.CHINA).parse(APP_EXPIRE_AT);
-            return expireAt != null && System.currentTimeMillis() > expireAt.getTime();
-        } catch (Exception ignored) {
-            return false;
-        }
+        return AppExpiryPolicy.isExpired(this);
     }
 
     private int countActiveAlarms(JSONArray rows) {
@@ -284,7 +278,7 @@ public class AlarmMonitorService extends Service {
             }
             String state = firstValue(alarm, "state", "status", "type");
             if (state.length() == 0 || !isAlarmCleared(state)) {
-                count++;
+                count += activeAlarmUnitCount(alarm);
             }
         }
         return count;
@@ -321,7 +315,7 @@ public class AlarmMonitorService extends Service {
                 if (alarm == null || !isActiveAlarm(alarm)) {
                     continue;
                 }
-                activeCount++;
+                activeCount += activeAlarmUnitCount(alarm);
                 if (latestActiveAlarm == null) {
                     latestActiveAlarm = alarm;
                 }
@@ -341,6 +335,29 @@ public class AlarmMonitorService extends Service {
     private boolean isActiveAlarm(JSONObject alarm) {
         String state = firstValue(alarm, "state", "status", "type");
         return state.length() == 0 || !isAlarmCleared(state);
+    }
+
+    private int activeAlarmUnitCount(JSONObject alarm) {
+        JSONArray details = alarmDetails(alarm);
+        if (details == null || details.length() == 0) {
+            return 1;
+        }
+        Set<String> sensorKeys = new HashSet<>();
+        int anonymousCount = 0;
+        for (int i = 0; i < details.length(); i++) {
+            JSONObject detail = details.optJSONObject(i);
+            if (detail == null) {
+                continue;
+            }
+            String key = firstValue(detail, "id", "deviceId", "sensorId", "number",
+                    "deviceNumber", "mac", "macAddress");
+            if (key.length() == 0) {
+                anonymousCount++;
+            } else {
+                sensorKeys.add(key);
+            }
+        }
+        return Math.max(1, sensorKeys.size() + anonymousCount);
     }
 
     private boolean shouldAlarmMakeSound(JSONObject alarm) {
