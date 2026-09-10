@@ -2,6 +2,146 @@
 
 本文件用于持续记录 App 的每次功能、界面和稳定性修改。最新记录放在最上方。
 
+## 2026-09-11
+
+### 打包版本 1.1.21
+
+- 替换“更换模具”图标为确认的灰色对称双箭头，增大上下间距、收细圆弧并缩短尾部约 10%。
+- 使用 Android 矢量资源，保持底部导航选中与未选中时的统一染色。
+- 版本号更新为 `1.1.21`，`versionCode` 更新为 `139`。
+
+## 2026-09-11
+
+### 打包版本 1.1.20
+
+- `versionCode` 更新为 `138`，`versionName` 和登录页版本号更新为 `1.1.20`。
+- 进入底部“更换模具”页面时新增提示弹窗，提醒“模具要绑定产线网关才能发出声光告警！”。
+- 提示只在点击底部“更换模具”入口进入时显示，页面内部刷新不会重复弹出。
+- 影响文件：`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-11
+
+### 打包版本 1.1.19
+
+- `versionCode` 更新为 `137`，`versionName` 和登录页版本号更新为 `1.1.19`。
+- 优化“更换模具”底部导航图标，改为上下对称、半径一致的循环双箭头 SVG。
+- 图标继续使用单色矢量路径，保持底部导航选中和未选中状态的统一染色。
+- 影响文件：`app/src/main/res/drawable/ic_mould_swap.xml`、`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-11
+
+### 打包版本 1.1.18
+
+- `versionCode` 更新为 `136`，`versionName` 和登录页版本号更新为 `1.1.18`。
+- 修复模具卡片展开后的传感器表格点击无效问题：点击单个传感器行、状态列时均可打开该传感器上下限修改弹窗。
+- 传感器行点击会阻止父级模具卡片抢事件，避免点击传感器时只触发模具卡片展开/收起。
+- 影响文件：`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-10
+
+### 打包版本 1.1.17
+
+- `versionCode` 更新为 `135`，`versionName` 和登录页版本号更新为 `1.1.17`。
+- “更换模具”底部导航图标重新绘制为循环双箭头 SVG 样式，更贴近切换/换绑语义。
+- 新图标继续使用单色矢量路径，保留底部导航选中和未选中的统一染色效果。
+- 影响文件：`app/src/main/res/drawable/ic_mould_swap.xml`、`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-10
+
+### 打包版本 1.1.16
+
+- `versionCode` 更新为 `134`，`versionName` 和登录页版本号更新为 `1.1.16`。
+- 新增“更换模具”底部导航专用 SVG 图标，采用模具方块和双向切换箭头组合，提升按钮语义识别。
+- 底部“更换模具”入口改用新图标，继续保留现有导航选中变色效果。
+- 影响文件：`app/src/main/res/drawable/ic_mould_swap.xml`、`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-10
+
+### 打包版本 1.1.15
+
+- `versionCode` 更新为 `133`，`versionName` 和登录页版本号更新为 `1.1.15`。
+- 底部导航新增独立入口“更换模具”，点击后进入网关管理页面，用于查看网关和更换绑定模具。
+- 模具页底部浮动按钮调整为“在线模具”和“离线模具”两个状态按钮，当前状态高亮显示。
+- 网关管理页面不再显示模具页浮动按钮，并取消对应底部预留高度，扩大列表显示范围。
+- 影响文件：`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-10
+
+### 打包版本 1.1.14
+
+- `versionCode` 更新为 `132`，`versionName` 和登录页版本号更新为 `1.1.14`。
+- 模具展开后的传感器列表支持点击单个传感器，直接打开该传感器的报警上下限修改弹窗。
+- 单传感器入口复用现有上下限保存流程，保存成功后刷新当前列表数据。
+- 影响文件：`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-10
+
+### 打包版本 1.1.13
+
+- `versionCode` 更新为 `131`，`versionName` 和登录页版本号更新为 `1.1.13`。
+- 应用启动图标替换为新版蓝色压力表盘与白色波形图标。
+- 重新生成 `mdpi`、`hdpi`、`xhdpi`、`xxhdpi`、`xxxhdpi` 五套图标资源，保持标准尺寸并避免桌面图标边缘出现黑边。
+- 影响文件：`app/src/main/res/mipmap-*/ic_launcher.png`、`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-09
+
+### 打包版本 1.1.12
+
+- `versionCode` 更新为 `130`，`versionName` 和登录页版本号更新为 `1.1.12`。
+- 优化安卓模具页加载速度：模具页增加按账号隔离的设备快照缓存，重新进入页面时可先显示上次结果，再后台刷新最新数据。
+- 模具页全量设备接口返回后同步复用到模具展开详情缓存，减少展开卡片时重复请求绑定设备列表。
+- 模具列表请求、模具压力请求和自动检查更新改用并行后台执行，避免告警角标或版本检查网络慢时阻塞模具数据加载。
+- 定时压力刷新成功后同步更新模具页缓存，保持下次进入页面的首屏数据更接近实时。
+- 影响文件：`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-09
+
+### 打包版本 1.1.11
+
+- `versionCode` 更新为 `129`，`versionName` 和登录页版本号更新为 `1.1.11`。
+- 新增每月自动检查更新机制：系统在每月 `1` 日上午后台触发检查，设备重启或 App 更新后会自动恢复下次调度。
+- App 在前台时发现新版本会直接显示现有更新弹窗；处于后台或锁屏时显示系统更新通知，点击通知进入 App 后弹出更新窗口。
+- 每月检查成功后当月不再重复请求；网络失败不会记录为已检查，下次进入 App 时会自动重试。
+- 自动检查继续复用现有国内镜像、APK 摘要、包名、版本号与签名证书校验流程。
+- 后台联网检查通过系统任务调度执行，等待网络可用后再运行，避免广播执行超时。
+- 影响文件：`app/src/main/java/cn/mitebo/iot/MonthlyUpdateReceiver.java`、`app/src/main/java/cn/mitebo/iot/MonthlyUpdateJobService.java`、`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/src/main/AndroidManifest.xml`、`app/build.gradle`。
+
+## 2026-09-09
+
+### 打包版本 1.1.10
+
+- `versionCode` 更新为 `128`，`versionName` 和登录页版本号更新为 `1.1.10`。
+- 应用启动图标改用新版蓝色压力表盘图片，重新生成 `mdpi`、`hdpi`、`xhdpi`、`xxhdpi`、`xxxhdpi` 多分辨率图标资源。
+- 新图标采用完整蓝色边缘背景，避免桌面图标出现黑边。
+- 影响文件：`app/src/main/res/mipmap-*/ic_launcher.png`、`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-09
+
+### 打包版本 1.1.9
+
+- `versionCode` 更新为 `127`，`versionName` 和登录页版本号更新为 `1.1.9`。
+- 重新处理应用启动图标，裁掉原图黑色外边并将主体整体放大约 `10%`。
+- 图标边缘改为蓝色背景过渡，减少不同系统启动器中出现黑边的问题。
+- 影响文件：`app/src/main/res/mipmap-*/ic_launcher.png`、`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-09
+
+### 打包版本 1.1.8
+
+- `versionCode` 更新为 `126`，`versionName` 和登录页版本号更新为 `1.1.8`。
+- 应用启动图标替换为蓝色压力表盘与压力曲线样式，并生成 `mdpi`、`hdpi`、`xhdpi`、`xxhdpi`、`xxxhdpi` 多分辨率资源。
+- 未将原始 `1254x1254` 大图加入安装包，避免 APK 体积异常增大。
+- 影响文件：`app/src/main/res/mipmap-*/ic_launcher.png`、`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
+## 2026-09-06
+
+### 打包版本 1.1.7
+
+- `versionCode` 更新为 `125`，`versionName` 和登录页版本号更新为 `1.1.7`。
+- 去除网关管理、在线模具和离线模具页面顶部的状态描述提示条，减少顶部占用空间。
+- 保留下方页面标题、在线离线数量统计和在线模具添加入口。
+- 影响文件：`app/src/main/java/cn/mitebo/iot/MainActivity.java`、`app/build.gradle`。
+
 ## 2026-09-01
 
 ### 打包版本 1.1.6

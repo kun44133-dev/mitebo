@@ -147,7 +147,9 @@ public class MainActivity extends Activity {
     private static final int MAX_CACHED_ALARM_POINTS_PER_SENSOR = 50;
     private static final int MAX_ALARM_PAGE_CACHE_ENTRIES = 8;
     private static final long ALARM_PAGE_CACHE_FRESH_MS = 60 * 1000L;
+    private static final long MOULD_PAGE_CACHE_FRESH_MS = 60 * 1000L;
     private static final int SENSOR_PICKER_PAGE_SIZE = 50;
+    private static final int GATEWAY_NAV_INDEX = 4;
     private static final int BOTTOM_NAV_HEIGHT_DP = 58;
     private static final int MOULD_TOGGLE_HEIGHT_DP = 40;
     private static final int MOULD_TOGGLE_NAV_GAP_DP = -3;
@@ -215,9 +217,13 @@ public class MainActivity extends Activity {
     private String lastSpokenAlarmKey = "";
     private long updateDownloadId = -1L;
     private AlertDialog updateDownloadDialog;
+    private AlertDialog updatePromptDialog;
     private UpdateInfo activeUpdateInfo;
     private boolean updateVerificationInProgress = false;
     private boolean updateDownloadReceiverRegistered = false;
+    private boolean monthlyUpdateReceiverRegistered = false;
+    private boolean automaticUpdateCheckInFlight = false;
+    private boolean automaticUpdateCheckAttempted = false;
     private final BroadcastReceiver updateDownloadReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -227,6 +233,16 @@ public class MainActivity extends Activity {
             long completedId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L);
             if (completedId == updateDownloadId) {
                 installDownloadedUpdate(completedId);
+            }
+        }
+    };
+    private final BroadcastReceiver monthlyUpdateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent != null
+                    && MonthlyUpdateReceiver.ACTION_UPDATE_AVAILABLE.equals(intent.getAction())) {
+                automaticUpdateCheckAttempted = false;
+                maybeRunMonthlyUpdateCheck();
             }
         }
     };
@@ -241,6 +257,7 @@ public class MainActivity extends Activity {
     private final Set<String> expandedAlarmMouldGroups = new HashSet<>();
     private final Set<String> expandedAlarmSensorGroups = new HashSet<>();
     private final LinkedHashMap<String, AlarmPageCache> alarmPageCache = new LinkedHashMap<>(8, 0.75f, true);
+    private final Map<String, MouldPageCache> mouldPageCache = new HashMap<>();
     private final List<String> expandedGatewayIds = new ArrayList<>();
     private final Map<String, Double> lastPressureByDevice = new HashMap<>();
     private final Map<String, Double> stableCandidatePressureByDevice = new HashMap<>();
@@ -331,6 +348,8 @@ public class MainActivity extends Activity {
         setContentView(root);
         root.addView(loading, loadingParams);
         registerUpdateDownloadReceiver();
+        registerMonthlyUpdateReceiver();
+        MonthlyUpdateReceiver.scheduleNext(this);
         if (isAppExpired()) {
             showExpiredScreen();
             return;
@@ -352,6 +371,10 @@ public class MainActivity extends Activity {
         setIntent(intent);
         applyAdaptiveSystemBars();
         applyDebugBadgeIntent(intent);
+        if (appInForeground) {
+            automaticUpdateCheckAttempted = false;
+            maybeRunMonthlyUpdateCheck();
+        }
     }
 
     @Override
@@ -374,11 +397,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        appInForeground = true;
+        maybeRunMonthlyUpdateCheck();
         if (isAppExpired()) {
             showExpiredScreen();
             return;
         }
-        appInForeground = true;
         stopAlarmMonitorService();
         if (token != null && token.length() > 0 && content != null) {
             fetchAlarmCount(true);
@@ -393,6 +417,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         appInForeground = false;
+        automaticUpdateCheckAttempted = false;
         refreshHandler.removeCallbacks(pressureRefresh);
         refreshHandler.removeCallbacks(alarmRefresh);
         listRequestInFlight = false;
@@ -417,9 +442,14 @@ public class MainActivity extends Activity {
         stopAlarmSoundLoop();
         shutdownAlarmTts();
         unregisterUpdateDownloadReceiver();
+        unregisterMonthlyUpdateReceiver();
         if (updateDownloadDialog != null) {
             updateDownloadDialog.dismiss();
             updateDownloadDialog = null;
+        }
+        if (updatePromptDialog != null) {
+            updatePromptDialog.dismiss();
+            updatePromptDialog = null;
         }
         super.onDestroy();
     }
@@ -429,7 +459,6 @@ public class MainActivity extends Activity {
     }
 
     private void showExpiredScreen() {
-        appInForeground = false;
         refreshHandler.removeCallbacks(pressureRefresh);
         refreshHandler.removeCallbacks(alarmRefresh);
         stopAlarmSoundLoop();
@@ -644,7 +673,7 @@ public class MainActivity extends Activity {
         panel.addView(tip, topMargin(dp(14)));
 
         TextView version = new TextView(this);
-        version.setText("作者 kunkun  版本号 1.1.6");
+        version.setText("作者 kunkun  版本号 1.1.21");
         version.setTextSize(13);
         version.setTextColor(0xffb7c9d9);
         version.setGravity(Gravity.CENTER);
@@ -991,7 +1020,7 @@ public class MainActivity extends Activity {
     }
 
     private int contentBottomPadding() {
-        if (currentTab != 2) {
+        if (currentTab != 2 || gatewayManagementMode) {
             return dp(24);
         }
         return dp(MOULD_TOGGLE_HEIGHT_DP + BOTTOM_NAV_HEIGHT_DP + 22);
@@ -1212,7 +1241,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 showEmpty("数据解析失败");
             }
-        }).execute();
+        }).executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
     }
 
     private int renderListRows(JSONArray rows) {
@@ -2989,23 +3018,6 @@ public class MainActivity extends Activity {
             });
             alarmDateChipView = addChip(chips, "日期查询", false, v -> showAlarmDatePicker());
             panel.addView(chips);
-        } else if (currentTab == 2) {
-            LinearLayout tip = new LinearLayout(this);
-            tip.setOrientation(LinearLayout.HORIZONTAL);
-            tip.setGravity(Gravity.CENTER_VERTICAL);
-            tip.setPadding(dp(12), dp(9), dp(12), dp(9));
-            tip.setBackground(roundedStroke(SURFACE, 14, 0xffe0e7f0));
-            TextView dot = new TextView(this);
-            dot.setText("●");
-            dot.setTextSize(14);
-            dot.setTextColor(offlineMouldMode ? 0xfff3d77a : GREEN);
-            tip.addView(dot, new LinearLayout.LayoutParams(dp(22), ViewGroup.LayoutParams.WRAP_CONTENT));
-            TextView text = new TextView(this);
-            text.setText(gatewayManagementMode ? "当前显示网关信息与在线状态" : offlineMouldMode ? "当前显示压力不波动的离线模具" : "只显示在线模具（实时压力有波动）");
-            text.setTextSize(13);
-            text.setTextColor(INK);
-            tip.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            panel.addView(tip);
         }
         page.addView(panel);
     }
@@ -3384,10 +3396,55 @@ public class MainActivity extends Activity {
         updateDownloadReceiverRegistered = false;
     }
 
+    private void registerMonthlyUpdateReceiver() {
+        if (monthlyUpdateReceiverRegistered) {
+            return;
+        }
+        IntentFilter filter = new IntentFilter(MonthlyUpdateReceiver.ACTION_UPDATE_AVAILABLE);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(monthlyUpdateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(monthlyUpdateReceiver, filter);
+        }
+        monthlyUpdateReceiverRegistered = true;
+    }
+
+    private void unregisterMonthlyUpdateReceiver() {
+        if (!monthlyUpdateReceiverRegistered) {
+            return;
+        }
+        try {
+            unregisterReceiver(monthlyUpdateReceiver);
+        } catch (IllegalArgumentException ignored) {
+            // Activity teardown may race with receiver cleanup.
+        }
+        monthlyUpdateReceiverRegistered = false;
+    }
+
+    private void maybeRunMonthlyUpdateCheck() {
+        if (!appInForeground
+                || automaticUpdateCheckAttempted
+                || automaticUpdateCheckInFlight
+                || !MonthlyUpdateReceiver.shouldCheckInForeground(this)) {
+            return;
+        }
+        automaticUpdateCheckAttempted = true;
+        checkForAppUpdate(null, true);
+    }
+
     private void checkForAppUpdate(TextView action) {
-        String idleText = action.getText().toString();
-        action.setEnabled(false);
-        action.setText("检查中");
+        checkForAppUpdate(action, false);
+    }
+
+    private void checkForAppUpdate(TextView action, boolean automatic) {
+        final String idleText = action == null ? "" : action.getText().toString();
+        if (action != null) {
+            action.setEnabled(false);
+            action.setText("检查中");
+        }
+        if (automatic) {
+            automaticUpdateCheckInFlight = true;
+        }
         new AsyncTask<Void, Void, UpdateInfo>() {
             @Override
             protected UpdateInfo doInBackground(Void... voids) {
@@ -3396,22 +3453,38 @@ public class MainActivity extends Activity {
 
             @Override
             protected void onPostExecute(UpdateInfo update) {
+                if (automatic) {
+                    automaticUpdateCheckInFlight = false;
+                }
                 if (!isActivityUsable()) {
                     return;
                 }
-                action.setEnabled(true);
-                action.setText(idleText);
-                if (update.error.length() > 0) {
-                    toast(update.error);
+                if (automatic && !appInForeground) {
+                    automaticUpdateCheckAttempted = false;
                     return;
                 }
+                if (action != null) {
+                    action.setEnabled(true);
+                    action.setText(idleText);
+                }
+                if (update.error.length() > 0) {
+                    if (!automatic) {
+                        toast(update.error);
+                    }
+                    return;
+                }
+                if (automatic) {
+                    MonthlyUpdateReceiver.markChecked(MainActivity.this);
+                }
                 if (compareVersions(update.version, currentAppVersionName()) <= 0) {
-                    toast("当前已是最新版本");
+                    if (!automatic) {
+                        toast("当前已是最新版本");
+                    }
                     return;
                 }
                 showUpdateDialog(update);
             }
-        }.execute();
+        }.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
     }
 
     private UpdateInfo fetchLatestRelease() {
@@ -3534,6 +3607,9 @@ public class MainActivity extends Activity {
     }
 
     private void showUpdateDialog(UpdateInfo update) {
+        if (updatePromptDialog != null && updatePromptDialog.isShowing()) {
+            return;
+        }
         String notes = update.notes.trim();
         if (notes.length() > 800) {
             notes = notes.substring(0, 800) + "...";
@@ -3546,6 +3622,8 @@ public class MainActivity extends Activity {
                 .setNegativeButton("稍后更新", null)
                 .setPositiveButton("下载并安装", (d, which) -> downloadAndInstallUpdate(update))
                 .create();
+        updatePromptDialog = dialog;
+        dialog.setOnDismissListener(d -> updatePromptDialog = null);
         dialog.setOnShowListener(d -> styleDialogButtons(dialog));
         showStyledDialog(dialog);
     }
@@ -4092,32 +4170,34 @@ public class MainActivity extends Activity {
         nav.setBackground(roundedStroke(SURFACE, 0, 0xffe2e8f0));
         nav.setElevation(dp(8));
 
-        int[] navOrder = {2, 1, 0, 3};
+        int[] navOrder = {2, GATEWAY_NAV_INDEX, 1, 0, 3};
         for (int i = 0; i < navOrder.length; i++) {
             final int index = navOrder[i];
+            final boolean gatewayNav = index == GATEWAY_NAV_INDEX;
+            final boolean selected = gatewayNav ? currentTab == 2 && gatewayManagementMode : currentTab == index && !(index == 2 && gatewayManagementMode);
             FrameLayout slot = new FrameLayout(this);
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.VERTICAL);
             item.setGravity(Gravity.CENTER);
             item.setPadding(0, dp(4), 0, dp(3));
-            item.setBackground(rounded(currentTab == index ? softAccent(index) : 0x00ffffff, 16));
+            item.setBackground(rounded(selected ? softAccent(gatewayNav ? 2 : index) : 0x00ffffff, 16));
 
             ImageView icon = new ImageView(this);
-            icon.setImageResource(tabIcons[index]);
-            int tint = index == 1 && unreadAlarmCount > 0 ? RED : (currentTab == index ? tabAccent(index) : 0xff667085);
+            icon.setImageResource(gatewayNav ? R.drawable.ic_mould_swap : tabIcons[index]);
+            int tint = index == 1 && unreadAlarmCount > 0 ? RED : (selected ? tabAccent(gatewayNav ? 2 : index) : 0xff667085);
             icon.setColorFilter(tint);
             item.addView(icon, new LinearLayout.LayoutParams(dp(23), dp(23)));
 
             TextView label = new TextView(this);
-            label.setText(index == 1 ? "告警中心" : index == 3 ? "设置" : tabTitles[index] + "监控");
+            label.setText(gatewayNav ? "更换模具" : index == 1 ? "告警中心" : index == 3 ? "设置" : tabTitles[index] + "监控");
             label.setTextSize(11);
-            label.setTextColor(currentTab == index ? tabAccent(index) : 0xff667085);
-            label.setTypeface(null, currentTab == index ? 1 : 0);
+            label.setTextColor(selected ? tabAccent(gatewayNav ? 2 : index) : 0xff667085);
+            label.setTypeface(null, selected ? 1 : 0);
             label.setGravity(Gravity.CENTER);
             item.addView(label, topMargin(dp(3)));
 
             item.setOnClickListener(v -> {
-                currentTab = index;
+                currentTab = gatewayNav ? 2 : index;
                 if (currentTab == 1) {
                     alarmDateManuallySelected = false;
                     alarmDateFilter = todayPrefix();
@@ -4130,13 +4210,19 @@ public class MainActivity extends Activity {
                     offlineMouldMode = false;
                     gatewayManagementMode = false;
                 } else {
-                    gatewayManagementMode = false;
+                    gatewayManagementMode = gatewayNav;
+                    if (gatewayNav) {
+                        offlineMouldMode = false;
+                    }
                 }
                 expandedMouldIds.clear();
                 expandedAlarmIds.clear();
                 clearAlarmGroupUiState();
                 expandedGatewayIds.clear();
                 showHome();
+                if (gatewayNav) {
+                    root.post(this::showGatewayMouldBindHint);
+                }
             });
             slot.addView(item, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -4167,17 +4253,17 @@ public class MainActivity extends Activity {
 
     private void addFloatingMouldControls() {
         floatingMouldControls = null;
-        if (currentTab != 2) {
+        if (currentTab != 2 || gatewayManagementMode) {
             return;
         }
         LinearLayout modeRow = new LinearLayout(this);
         modeRow.setOrientation(LinearLayout.HORIZONTAL);
         modeRow.setGravity(Gravity.CENTER);
         modeRow.setBackgroundColor(Color.TRANSPARENT);
-        TextView gatewayButton = gatewayModeButton();
-        LinearLayout.LayoutParams gatewayParams = new LinearLayout.LayoutParams(0, dp(MOULD_TOGGLE_HEIGHT_DP), 1);
-        modeRow.addView(gatewayButton, gatewayParams);
-        TextView rightButton = gatewayManagementMode ? gatewayRefreshButton() : mouldModeToggleButton();
+        TextView onlineButton = mouldModeButton(false);
+        LinearLayout.LayoutParams onlineParams = new LinearLayout.LayoutParams(0, dp(MOULD_TOGGLE_HEIGHT_DP), 1);
+        modeRow.addView(onlineButton, onlineParams);
+        TextView rightButton = mouldModeButton(true);
         LinearLayout.LayoutParams rightParams = new LinearLayout.LayoutParams(0, dp(MOULD_TOGGLE_HEIGHT_DP), 1);
         rightParams.leftMargin = dp(10);
         modeRow.addView(rightButton, rightParams);
@@ -4188,6 +4274,18 @@ public class MainActivity extends Activity {
         root.addView(modeRow, toggleParams);
         updateFloatingMouldControlsPosition();
         root.post(this::updateFloatingMouldControlsPosition);
+    }
+
+    private void showGatewayMouldBindHint() {
+        if (!isActivityUsable() || currentTab != 2 || !gatewayManagementMode) {
+            return;
+        }
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("更换模具提示")
+                .setMessage("模具要绑定产线网关才能发出声光告警！")
+                .setPositiveButton("知道了", null)
+                .create();
+        showStyledDialog(dialog);
     }
 
     private void updateFloatingMouldControlsPosition() {
@@ -4407,6 +4505,11 @@ public class MainActivity extends Activity {
     }
 
     private void renderPressureMoulds(JSONArray mouldRows, int requestVersion) {
+        MouldPageCache cached = mouldPageCache.get(mouldPageCacheKey());
+        final boolean renderedFromCache = cached != null && cached.isFresh();
+        if (renderedFromCache) {
+            renderPressureMouldsWithDevices(mouldRows, cached.devices, requestVersion);
+        }
         mouldPressureRequestInFlight = true;
         int pressureRequestVersion = ++mouldPressureRequestVersion;
         new ApiTask("GET", "/yujing/device/list?pageNum=1&pageSize=1000", null, true, result -> {
@@ -4418,114 +4521,136 @@ public class MainActivity extends Activity {
                 return;
             }
             if (!result.ok) {
-                updateFixedMouldGatewayCount("在线 - / 离线 -");
-                showEmpty(result.message);
+                if (!renderedFromCache) {
+                    updateFixedMouldGatewayCount("在线 - / 离线 -");
+                    showEmpty(result.message);
+                } else {
+                    toast("模具压力刷新失败，已保留上次结果");
+                }
                 return;
             }
             try {
                 JSONObject json = new JSONObject(result.body);
                 JSONArray devices = json.optJSONArray("rows");
-                Map<String, Boolean> liveMouldIds = new HashMap<>();
-                Map<String, Integer> sensorCountByMouldId = new HashMap<>();
-                long now = System.currentTimeMillis();
-                Map<String, Boolean> busyMouldIds = new HashMap<>();
-                Map<String, Boolean> offlineMouldIds = new HashMap<>();
-                for (int i = 0; i < mouldRows.length(); i++) {
-                    JSONObject mould = mouldRows.optJSONObject(i);
-                    if (mould == null) {
+                if (devices == null) {
+                    devices = new JSONArray();
+                }
+                cacheMouldPageDevices(devices);
+                renderPressureMouldsWithDevices(mouldRows, devices, requestVersion);
+            } catch (Exception e) {
+                if (!renderedFromCache) {
+                    updateFixedMouldGatewayCount("在线 - / 离线 -");
+                    showEmpty("模具压力筛选失败");
+                }
+            }
+        }).executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
+    }
+
+    private void renderPressureMouldsWithDevices(JSONArray mouldRows, JSONArray devices, int requestVersion) {
+        if (requestVersion != listRequestVersion || currentTab != 2 || gatewayManagementMode || content == null) {
+            return;
+        }
+        try {
+            clearVisibleMouldValueViews();
+            content.removeAllViews();
+            Map<String, Boolean> liveMouldIds = new HashMap<>();
+            Map<String, Integer> sensorCountByMouldId = new HashMap<>();
+            long now = System.currentTimeMillis();
+            Map<String, Boolean> busyMouldIds = new HashMap<>();
+            Map<String, Boolean> offlineMouldIds = new HashMap<>();
+            for (int i = 0; i < mouldRows.length(); i++) {
+                JSONObject mould = mouldRows.optJSONObject(i);
+                if (mould == null) {
+                    continue;
+                }
+                String mouldId = mould.optString("id");
+                String stateMouldId = mouldStateKey(mouldId);
+                Boolean previousBusy = mouldBusyById.get(stateMouldId);
+                Boolean busyState = mouldBusyStateByWebRule(mould);
+                if (busyState == null) {
+                    busyState = previousBusy;
+                }
+                if (Boolean.TRUE.equals(busyState)) {
+                    busyMouldIds.put(mouldId, true);
+                    mouldBusyById.put(stateMouldId, true);
+                } else if (Boolean.FALSE.equals(busyState)) {
+                    offlineMouldIds.put(mouldId, true);
+                    if (Boolean.TRUE.equals(previousBusy)) {
+                        activeMouldUntil.put(stateMouldId, now - 1);
+                    }
+                    mouldBusyById.put(stateMouldId, false);
+                }
+            }
+            if (devices != null) {
+                for (int i = 0; i < devices.length(); i++) {
+                    JSONObject device = devices.optJSONObject(i);
+                    if (device == null) {
                         continue;
                     }
-                    String mouldId = mould.optString("id");
-                    String stateMouldId = mouldStateKey(mouldId);
-                    Boolean previousBusy = mouldBusyById.get(stateMouldId);
-                    Boolean busyState = mouldBusyStateByWebRule(mould);
-                    if (busyState == null) {
-                        busyState = previousBusy;
+                    restoreLowerLimitIfPressureReturned(device);
+                    String mouldId = device.optString("mouldId");
+                    if (mouldId.length() == 0) {
+                        JSONObject mould = device.optJSONObject("mould");
+                        mouldId = mould == null ? "" : mould.optString("id");
                     }
-                    if (Boolean.TRUE.equals(busyState)) {
-                        busyMouldIds.put(mouldId, true);
-                        mouldBusyById.put(stateMouldId, true);
-                    } else if (Boolean.FALSE.equals(busyState)) {
-                        offlineMouldIds.put(mouldId, true);
-                        if (Boolean.TRUE.equals(previousBusy)) {
-                            activeMouldUntil.put(stateMouldId, now - 1);
-                        }
-                        mouldBusyById.put(stateMouldId, false);
-                    }
-                }
-                if (devices != null) {
-                    for (int i = 0; i < devices.length(); i++) {
-                        JSONObject device = devices.optJSONObject(i);
-                        if (device == null) {
-                            continue;
-                        }
-                        restoreLowerLimitIfPressureReturned(device);
-                        String mouldId = device.optString("mouldId");
-                        if (mouldId.length() == 0) {
-                            JSONObject mould = device.optJSONObject("mould");
-                            mouldId = mould == null ? "" : mould.optString("id");
-                        }
-                        if (mouldId.length() > 0 && hasLivePressure(device)) {
-                            Integer sensorCount = sensorCountByMouldId.get(mouldId);
-                            sensorCountByMouldId.put(mouldId, sensorCount == null ? 1 : sensorCount + 1);
-                            liveMouldIds.put(mouldId, true);
-                            if (Boolean.TRUE.equals(busyMouldIds.get(mouldId))) {
-                                updateStaticPressure(device, false);
-                            } else if (Boolean.TRUE.equals(offlineMouldIds.get(mouldId)) || canCaptureStaticAfterMouldOffline(mouldId, now)) {
-                                updateStaticPressure(device, true);
-                            }
+                    if (mouldId.length() > 0 && hasLivePressure(device)) {
+                        Integer sensorCount = sensorCountByMouldId.get(mouldId);
+                        sensorCountByMouldId.put(mouldId, sensorCount == null ? 1 : sensorCount + 1);
+                        liveMouldIds.put(mouldId, true);
+                        if (Boolean.TRUE.equals(busyMouldIds.get(mouldId))) {
+                            updateStaticPressure(device, false);
                         } else if (Boolean.TRUE.equals(offlineMouldIds.get(mouldId)) || canCaptureStaticAfterMouldOffline(mouldId, now)) {
                             updateStaticPressure(device, true);
                         }
+                    } else if (Boolean.TRUE.equals(offlineMouldIds.get(mouldId)) || canCaptureStaticAfterMouldOffline(mouldId, now)) {
+                        updateStaticPressure(device, true);
                     }
                 }
-                int count = 0;
-                Set<String> latestOfflineAlarmMouldIds = new HashSet<>();
-                int onlineTotal = 0;
-                int offlineTotal = 0;
-                for (int i = 0; i < mouldRows.length(); i++) {
-                    JSONObject mould = mouldRows.optJSONObject(i);
-                    if (mould == null) {
-                        continue;
-                    }
-                    String mouldId = mould.optString("id");
-                    if (Boolean.TRUE.equals(busyMouldIds.get(mouldId))) {
-                        onlineTotal++;
-                    } else if (Boolean.TRUE.equals(offlineMouldIds.get(mouldId)) && liveMouldIds.containsKey(mouldId)) {
-                        offlineTotal++;
-                    }
-                }
-                updateFixedMouldGatewayCount("在线 " + onlineTotal + " / 离线 " + offlineTotal);
-                List<JSONObject> displayMoulds = alarmFirstMoulds(mouldRows);
-                for (int i = 0; i < displayMoulds.size(); i++) {
-                    JSONObject mould = displayMoulds.get(i);
-                    String mouldId = mould.optString("id");
-                    boolean online = Boolean.TRUE.equals(busyMouldIds.get(mouldId));
-                    boolean offline = Boolean.TRUE.equals(offlineMouldIds.get(mouldId)) && liveMouldIds.containsKey(mouldId);
-                    if (offline && mouldId.length() > 0) {
-                        latestOfflineAlarmMouldIds.add(mouldId);
-                    }
-                    if ((!offlineMouldMode && online) || (offlineMouldMode && offline)) {
-                        mould.put("_dynamicOnline", online);
-                        mould.put("_offlinePressure", offline);
-                        mould.put("_sensorCount", sensorCountByMouldId.containsKey(mouldId) ? sensorCountByMouldId.get(mouldId) : 0);
-                        content.addView(cardFor(mould), topMargin(dp(10)));
-                        count++;
-                    }
-                }
-                offlineAlarmMouldIds.clear();
-                offlineAlarmMouldIds.addAll(latestOfflineAlarmMouldIds);
-                saveOfflineAlarmMouldIds();
-                if (count == 0) {
-                    showEmpty(offlineMouldMode ? "暂无离线模具" : "暂无压力动态波动的模具");
-                } else {
-                    refreshHandler.post(this::refreshVisibleMouldPressureValues);
-                }
-            } catch (Exception e) {
-                updateFixedMouldGatewayCount("在线 - / 离线 -");
-                showEmpty("模具压力筛选失败");
             }
-        }).execute();
+            int count = 0;
+            Set<String> latestOfflineAlarmMouldIds = new HashSet<>();
+            int onlineTotal = 0;
+            int offlineTotal = 0;
+            for (int i = 0; i < mouldRows.length(); i++) {
+                JSONObject mould = mouldRows.optJSONObject(i);
+                if (mould == null) {
+                    continue;
+                }
+                String mouldId = mould.optString("id");
+                if (Boolean.TRUE.equals(busyMouldIds.get(mouldId))) {
+                    onlineTotal++;
+                } else if (Boolean.TRUE.equals(offlineMouldIds.get(mouldId)) && liveMouldIds.containsKey(mouldId)) {
+                    offlineTotal++;
+                }
+            }
+            updateFixedMouldGatewayCount("在线 " + onlineTotal + " / 离线 " + offlineTotal);
+            List<JSONObject> displayMoulds = alarmFirstMoulds(mouldRows);
+            for (int i = 0; i < displayMoulds.size(); i++) {
+                JSONObject mould = displayMoulds.get(i);
+                String mouldId = mould.optString("id");
+                boolean online = Boolean.TRUE.equals(busyMouldIds.get(mouldId));
+                boolean offline = Boolean.TRUE.equals(offlineMouldIds.get(mouldId)) && liveMouldIds.containsKey(mouldId);
+                if (offline && mouldId.length() > 0) {
+                    latestOfflineAlarmMouldIds.add(mouldId);
+                }
+                if ((!offlineMouldMode && online) || (offlineMouldMode && offline)) {
+                    mould.put("_dynamicOnline", online);
+                    mould.put("_offlinePressure", offline);
+                    mould.put("_sensorCount", sensorCountByMouldId.containsKey(mouldId) ? sensorCountByMouldId.get(mouldId) : 0);
+                    content.addView(cardFor(mould), topMargin(dp(10)));
+                    count++;
+                }
+            }
+            offlineAlarmMouldIds.clear();
+            offlineAlarmMouldIds.addAll(latestOfflineAlarmMouldIds);
+            saveOfflineAlarmMouldIds();
+            if (count == 0) {
+                showEmpty(offlineMouldMode ? "暂无离线模具" : "暂无压力动态波动的模具");
+            }
+        } catch (Exception e) {
+            updateFixedMouldGatewayCount("在线 - / 离线 -");
+            showEmpty("模具压力筛选失败");
+        }
     }
 
     private List<JSONObject> alarmFirstMoulds(JSONArray mouldRows) {
@@ -4556,6 +4681,40 @@ public class MainActivity extends Activity {
         }
         String mouldId = mould.optString("id");
         return mouldId.length() > 0 && activeAlarmMouldIds.contains(mouldId);
+    }
+
+    private String mouldPageCacheKey() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getString("saved_username", "").trim() + "|mould_devices";
+    }
+
+    private void cacheMouldPageDevices(JSONArray devices) {
+        if (devices == null) {
+            return;
+        }
+        mouldPageCache.put(mouldPageCacheKey(), new MouldPageCache(devices));
+        Map<String, JSONArray> groupedDevices = new HashMap<>();
+        for (int i = 0; i < devices.length(); i++) {
+            JSONObject device = devices.optJSONObject(i);
+            if (device == null) {
+                continue;
+            }
+            String mouldId = device.optString("mouldId");
+            if (mouldId.length() == 0) {
+                JSONObject mould = device.optJSONObject("mould");
+                mouldId = mould == null ? "" : mould.optString("id");
+            }
+            if (mouldId.length() == 0) {
+                continue;
+            }
+            JSONArray rows = groupedDevices.get(mouldId);
+            if (rows == null) {
+                rows = new JSONArray();
+                groupedDevices.put(mouldId, rows);
+            }
+            rows.put(device);
+        }
+        mouldDropdownDeviceCache.clear();
+        mouldDropdownDeviceCache.putAll(groupedDevices);
     }
 
     private boolean hasLivePressure(JSONObject device) {
@@ -4901,6 +5060,8 @@ public class MainActivity extends Activity {
         visiblePressureViews.clear();
         visibleStandardViews.clear();
         visibleUpdateViews.clear();
+        mouldPageCache.clear();
+        mouldDropdownDeviceCache.clear();
     }
 
     private View cardFor(JSONObject item) {
@@ -6692,10 +6853,12 @@ public class MainActivity extends Activity {
                     }
                     LinearLayout row = tableRow();
                     row.setBackground(roundedStroke(i % 2 == 0 ? 0xfffbfdff : 0xfff6f9fd, 10, 0xffedf2f7));
+                    attachSensorLimitClick(row, device);
                     addSensorIdentityCell(row, device, 2.25f);
                     TextView pressureView = addTableCell(row, pressureWithUnit(device.optString("pressure")), 1.2f, false, BLUE, Gravity.CENTER);
                     TextView standardView = addTableCell(row, pressureWithUnit(staticPressureText(device)), 1.2f, false, 0xff334155, Gravity.CENTER);
                     LinearLayout statusCell = addSensorStatusCell(row, device, 0.85f);
+                    attachSensorLimitClick(statusCell, device);
                     table.addView(row, topMargin(dp(6)));
                     String key = deviceKey(device);
                     if (key.length() > 0) {
@@ -6708,6 +6871,17 @@ public class MainActivity extends Activity {
                 table.addView(meta("传感器压力解析失败"), topMargin(dp(8)));
             }
         }).execute();
+    }
+
+    private void attachSensorLimitClick(View view, JSONObject device) {
+        view.setClickable(true);
+        view.setOnTouchListener((v, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_DOWN && v.getParent() != null) {
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+            }
+            return false;
+        });
+        view.setOnClickListener(v -> showDeviceLimitDialog(device));
     }
 
     private LinearLayout tableRow() {
@@ -6864,6 +7038,32 @@ public class MainActivity extends Activity {
         return button;
     }
 
+    private TextView mouldModeButton(boolean offlineMode) {
+        TextView button = new TextView(this);
+        boolean selected = offlineMouldMode == offlineMode;
+        button.setText(offlineMode ? "离线模具" : "在线模具");
+        button.setTextSize(13);
+        button.setTypeface(null, 1);
+        button.setTextColor(selected ? 0xffffffff : BLUE);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(dp(12), 0, dp(12), 0);
+        button.setBackground(selected ? gradient(BLUE, CYAN, 20) : roundedStroke(0xfff8fbff, 20, 0xffb9d7ff));
+        if (Build.VERSION.SDK_INT >= 21) {
+            button.setElevation(0);
+            button.setStateListAnimator(null);
+        }
+        button.setOnClickListener(v -> {
+            if (offlineMouldMode == offlineMode) {
+                return;
+            }
+            offlineMouldMode = offlineMode;
+            gatewayManagementMode = false;
+            expandedMouldIds.clear();
+            showHome();
+        });
+        return button;
+    }
+
     private TextView gatewayModeButton() {
         TextView button = new TextView(this);
         button.setText(gatewayManagementMode ? "模具监控" : "网关管理");
@@ -7001,6 +7201,7 @@ public class MainActivity extends Activity {
             row.setOrientation(LinearLayout.VERTICAL);
             row.setPadding(dp(11), dp(10), dp(11), dp(10));
             row.setBackground(roundedStroke(SURFACE, 12, 0xffe3edf8));
+            attachSensorLimitClick(row, device);
 
             TextView title = new TextView(this);
             title.setText(primaryTitle(device));
@@ -7609,6 +7810,7 @@ public class MainActivity extends Activity {
                 if (rows == null) {
                     return;
                 }
+                cacheMouldPageDevices(rows);
                 long now = System.currentTimeMillis();
                 for (int i = 0; i < rows.length(); i++) {
                     JSONObject device = rows.optJSONObject(i);
@@ -7666,7 +7868,7 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception ignored) {
             }
-        }).execute();
+        }).executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
     }
 
     private void clearVisibleMouldValueViews() {
@@ -10656,6 +10858,20 @@ public class MainActivity extends Activity {
             this.savedAt = System.currentTimeMillis();
             this.signature = "";
             this.rowSignature = rowSignature == null ? "" : rowSignature;
+        }
+    }
+
+    private static class MouldPageCache {
+        final JSONArray devices;
+        final long savedAt;
+
+        MouldPageCache(JSONArray devices) {
+            this.devices = devices;
+            this.savedAt = System.currentTimeMillis();
+        }
+
+        boolean isFresh() {
+            return System.currentTimeMillis() - savedAt <= MOULD_PAGE_CACHE_FRESH_MS;
         }
     }
 
