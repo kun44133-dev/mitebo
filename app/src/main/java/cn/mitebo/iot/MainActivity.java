@@ -673,7 +673,7 @@ public class MainActivity extends Activity {
         panel.addView(tip, topMargin(dp(14)));
 
         TextView version = new TextView(this);
-        version.setText("作者 kunkun  版本号 1.1.21");
+        version.setText("作者 kunkun  版本号 1.1.25");
         version.setTextSize(13);
         version.setTextColor(0xffb7c9d9);
         version.setGravity(Gravity.CENTER);
@@ -6875,12 +6875,6 @@ public class MainActivity extends Activity {
 
     private void attachSensorLimitClick(View view, JSONObject device) {
         view.setClickable(true);
-        view.setOnTouchListener((v, event) -> {
-            if (event.getAction() == MotionEvent.ACTION_DOWN && v.getParent() != null) {
-                v.getParent().requestDisallowInterceptTouchEvent(true);
-            }
-            return false;
-        });
         view.setOnClickListener(v -> showDeviceLimitDialog(device));
     }
 
@@ -9771,7 +9765,8 @@ public class MainActivity extends Activity {
             if (raw.length() > 0 && !"null".equals(raw)) {
                 boolean cleared = isAlarmCleared(raw);
                 TextView badge = new TextView(this);
-                badge.setText(cleared ? "已消除" : "未消除");
+                int alarmSensorCount = activeAlarmUnitCount(item);
+                badge.setText(cleared ? "已消除" : alarmSensorCount > 1 ? "未消除 " + alarmSensorCount + "条" : "未消除");
                 badge.setTextSize(11);
                 badge.setTextColor(cleared ? 0xff0f766e : 0xffdc2626);
                 badge.setPadding(dp(8), dp(3), dp(8), dp(3));
